@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""snapback: Time-Machine-style backups with rsync. Every snapshot is a full, browsable copy;
+unchanged files are hard-linked to the previous snapshot, so they take no extra space."""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+STAMP = "%Y-%m-%d_%H%M%S"
+STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}$")
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def die(msg):
+    sys.exit(f"snapback: {msg}")
+
+
+def human(n):
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T"):
+        if n < 1024 or u == "T":
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+
+
+def snapshots(dest):
+    if not dest.is_dir():
+        return []
+    return sorted(p for p in dest.iterdir() if p.is_dir() and not p.is_symlink() and STAMP_RE.match(p.name))
+
+
+def when(p):
+    return datetime.strptime(p.name, STAMP)
+
+
+def plan_keep(snaps, keep_last, daily, weekly, monthly, yearly):
+    """Return the set of snapshots to keep (newest per day/week/month/year bucket)."""
+    keep = set(snaps[-keep_last:]) if keep_last else set()
+    rules = ((daily, lambda d: d.strftime("%Y-%m-%d")), (weekly, lambda d: "%d-W%02d" % d.isocalendar()[:2]),
+             (monthly, lambda d: d.strftime("%Y-%m")), (yearly, lambda d: d.strftime("%Y")))
+    for count, bucket in rules:
+        if not count:
+            continue
+        seen = []
+        for s in reversed(snaps):
+            b = bucket(when(s))
+            if b not in seen:
+                seen.append(b)
+                keep.add(s)
+                if len(seen) >= count:
+                    break
+    return keep
+
+
+def rsync_cmd(src, target, link_dest, excludes, exclude_from, dry, verbose):
+    cmd = ["rsync", "-aHAX", "--numeric-ids", "--delete", "--delete-excluded", "--partial", "--info=stats1"]
+    if not verbose:
+        cmd.append("--quiet")
+    else:
+        cmd.append("--info=progress2,stats1")
+    if link_dest:
+        cmd.append(f"--link-dest={link_dest}")
+    for e in excludes:
+        cmd.append(f"--exclude={e}")
+    if exclude_from:
+        cmd.append(f"--exclude-from={exclude_from}")
+    if dry:
+        cmd.append("--dry-run")
+    return cmd + [src.rstrip("/") + "/", str(target) + "/"]
+
+
+def du(path):
+    r = subprocess.run(["du", "-sB1", str(path)], capture_output=True, text=True)
+    return int(r.stdout.split()[0]) if r.stdout else 0
+
+
+def cmd_backup(a):
+    if not shutil.which("rsync"):
+        die("rsync is not installed (e.g. sudo apt install rsync / sudo dnf install rsync)")
+    src = os.path.abspath(os.path.expanduser(a.source))
+    dest = Path(os.path.abspath(os.path.expanduser(a.dest)))
+    if not os.path.isdir(src):
+        die(f"source folder not found: {src}")
+    if dest == Path(src) or str(dest).startswith(src.rstrip("/") + "/"):
+        if not any(str(dest).startswith(os.path.join(src, e.strip("/"))) for e in a.exclude):
+            die("the backup folder is inside the source; add it with --exclude or choose another destination")
+    if a.require_mount and not os.path.ismount(a.require_mount):
+        die(f"{a.require_mount} is not mounted (is the backup drive plugged in?). Nothing done.")
+    dest.mkdir(parents=True, exist_ok=True)
+    lock = dest / ".snapback.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+    except FileExistsError:
+        pid = lock.read_text().strip()
+        if pid.isdigit() and os.path.exists(f"/proc/{pid}"):
+            die(f"another backup into {dest} is running (PID {pid})")
+        lock.unlink()
+        return cmd_backup(a)
+    try:
+        snaps = snapshots(dest)
+        prev = snaps[-1] if snaps else None
+        name = datetime.now().strftime(STAMP)
+        work = dest / f".in-progress-{name}"
+        final = dest / name
+        # Resume a crashed run instead of starting from scratch.
+        stale = sorted(dest.glob(".in-progress-*"))
+        if stale and not a.dry_run:
+            stale[-1].rename(work)
+            for s in stale[:-1]:
+                shutil.rmtree(s, ignore_errors=True)
+        cmd = rsync_cmd(src, work, prev, a.exclude, a.exclude_from, a.dry_run, a.verbose)
+        print(f"Backing up {c(src, '1')} → {final}" + (f"  (unchanged files linked to {prev.name})" if prev else "  (first full copy)"))
+        t0 = time.time()
+        r = subprocess.run(cmd)
+        if r.returncode not in (0, 24):  # 24 = some files vanished during transfer: normal for live folders
+            die(f"rsync failed (exit {r.returncode}). The partial snapshot is kept and the next run resumes it.")
+        if a.dry_run:
+            print("Dry run: nothing written.")
+            return
+        work.rename(final)
+        latest = dest / "latest"
+        if latest.is_symlink() or latest.exists():
+            latest.unlink()
+        latest.symlink_to(final.name)
+        print(f"{c('✓', '32')} snapshot {final.name} done in {time.time() - t0:.0f}s")
+        if any((a.keep_last, a.keep_daily, a.keep_weekly, a.keep_monthly, a.keep_yearly)):
+            prune(dest, a, quiet=True)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def prune(dest, a, quiet=False):
+    snaps = snapshots(dest)
+    if not any((a.keep_last, a.keep_daily, a.keep_weekly, a.keep_monthly, a.keep_yearly)):
+        die("say what to keep, e.g. --keep-daily 7 --keep-weekly 4 --keep-monthly 12")
+    keep = plan_keep(snaps, a.keep_last, a.keep_daily, a.keep_weekly, a.keep_monthly, a.keep_yearly)
+    keep.add(snaps[-1]) if snaps else None  # never delete the newest
+    gone = [s for s in snaps if s not in keep]
+    if not gone:
+        if not quiet:
+            print(f"Nothing to prune ({len(snaps)} snapshots, all kept).")
+        return
+    for s in gone:
+        if getattr(a, "dry_run", False):
+            print(f"would delete {s.name}")
+        else:
+            shutil.rmtree(s)
+            print(f"deleted old snapshot {s.name}")
+    print(f"{len(snaps) - len(gone)} snapshot(s) kept.")
+
+
+def cmd_list(dest):
+    snaps = snapshots(dest)
+    if not snaps:
+        print(f"No snapshots in {dest}.")
+        return
+    print(c("SNAPSHOT            AGE        NEW DATA", "2"))
+    # du counts hard-linked files once, in the first folder it meets: so per-snapshot figures are "new data".
+    r = subprocess.run(["du", "-sB1"] + [str(s) for s in snaps], capture_output=True, text=True)
+    sizes = {line.split("\t")[1]: int(line.split("\t")[0]) for line in r.stdout.splitlines() if "\t" in line}
+    now = datetime.now()
+    for s in snaps:
+        age = now - when(s)
+        age_s = f"{age.days}d" if age.days else f"{age.seconds // 3600}h{age.seconds % 3600 // 60:02d}m"
+        print(f"{s.name}  {age_s:>9}  {human(sizes.get(str(s), 0)):>9}" + (c("  ← latest", "2") if s == snaps[-1] else ""))
+    total = sum(sizes.values())
+    print(c(f"\n{len(snaps)} snapshots, {human(total)} on disk in total · free on drive: {human(shutil.disk_usage(dest).free)}", "2"))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="snapback", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Time-Machine-style backups with rsync and hard links.",
+                                 epilog="""examples:
+  snapback ~/papers /mnt/backup/papers                      make a snapshot
+  snapback ~/papers /mnt/backup/papers --keep-daily 7 --keep-weekly 4 --keep-monthly 12
+  snapback ~ /mnt/usb/home --exclude .cache --exclude 'node_modules' --require-mount /mnt/usb
+  snapback --list /mnt/backup/papers                        list snapshots and the space each adds
+  snapback --prune /mnt/backup/papers --keep-daily 7        delete old snapshots by rule
+
+restore: every snapshot is a normal folder. Copy back what you need, e.g.
+  cp -a /mnt/backup/papers/latest/thesis.tex ~/papers/
+
+daily at 2:30 with autorun:
+  autorun add backup --at "daily 02:30" -- snapback ~/papers /mnt/backup/papers --keep-daily 14 --keep-monthly 12""")
+    ap.add_argument("source", nargs="?", help="folder to back up")
+    ap.add_argument("dest", nargs="?", help="folder that holds the snapshots")
+    ap.add_argument("--list", metavar="DEST", help="list snapshots in DEST")
+    ap.add_argument("--prune", metavar="DEST", help="delete old snapshots in DEST according to --keep-* rules")
+    ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="rsync exclude pattern (repeatable)")
+    ap.add_argument("--exclude-from", metavar="FILE", help="file with one exclude pattern per line")
+    ap.add_argument("--require-mount", metavar="PATH", help="only run if PATH is a mounted drive")
+    for k, h in (("last", "the N newest"), ("daily", "newest of each of the last N days"), ("weekly", "… N weeks"),
+                 ("monthly", "… N months"), ("yearly", "… N years")):
+        ap.add_argument(f"--keep-{k}", type=int, default=0, metavar="N", help=f"retention: keep {h}")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="show what would happen")
+    ap.add_argument("-v", "--verbose", action="store_true", help="show rsync progress")
+    a = ap.parse_args()
+    if a.list:
+        return cmd_list(Path(os.path.expanduser(a.list)))
+    if a.prune:
+        return prune(Path(os.path.expanduser(a.prune)), a)
+    if not (a.source and a.dest):
+        ap.print_help()
+        sys.exit(2)
+    cmd_backup(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nsnapback: interrupted; the partial snapshot is kept and the next run resumes it.")

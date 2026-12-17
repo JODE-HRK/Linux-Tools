@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""mirror: switch pip, conda, npm, Hugging Face and Go downloads to fast mirrors in China, or back to the defaults.
+Only touches your own config files, and backs each one up before changing it."""
+import argparse
+import configparser
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+CFG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+PIP_CONF = Path(os.environ.get("PIP_CONFIG_FILE") or CFG / "pip" / "pip.conf")
+CONDARC = HOME / ".condarc"
+NPMRC = HOME / ".npmrc"
+ENV_FILE = CFG / "linux-tools" / "mirror.env"
+SOURCE_LINE = f'[ -f "{ENV_FILE}" ] && . "{ENV_FILE}"  # added by linux-tools mirror'
+BEGIN, END = "# >>> linux-tools mirror >>>", "# <<< linux-tools mirror <<<"
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+TUNA_CONDA = "https://mirrors.tuna.tsinghua.edu.cn/anaconda"
+NPMMIRROR = "https://registry.npmmirror.com"
+HF = "https://hf-mirror.com"
+GOPROXY_CN = "https://goproxy.cn"
+PROVIDERS = {
+    "tuna": {"name": "Tsinghua University", "pip": "https://pypi.tuna.tsinghua.edu.cn/simple", "conda": TUNA_CONDA,
+             "npm": NPMMIRROR, "hf": HF, "go": GOPROXY_CN},
+    "ustc": {"name": "USTC", "pip": "https://mirrors.ustc.edu.cn/pypi/simple", "conda": "https://mirrors.ustc.edu.cn/anaconda",
+             "npm": NPMMIRROR, "hf": HF, "go": GOPROXY_CN},
+    "bfsu": {"name": "Beijing Foreign Studies Univ.", "pip": "https://mirrors.bfsu.edu.cn/pypi/web/simple",
+             "conda": "https://mirrors.bfsu.edu.cn/anaconda", "npm": NPMMIRROR, "hf": HF, "go": GOPROXY_CN},
+    "sjtu": {"name": "Shanghai Jiao Tong Univ.", "pip": "https://mirror.sjtu.edu.cn/pypi/web/simple",
+             "conda": "https://mirror.sjtu.edu.cn/anaconda", "npm": NPMMIRROR, "hf": HF, "go": GOPROXY_CN},
+    "aliyun": {"name": "Alibaba Cloud", "pip": "https://mirrors.aliyun.com/pypi/simple", "conda": TUNA_CONDA,
+               "npm": NPMMIRROR, "hf": HF, "go": "https://mirrors.aliyun.com/goproxy"},
+    "tencent": {"name": "Tencent Cloud", "pip": "https://mirrors.cloud.tencent.com/pypi/simple", "conda": TUNA_CONDA,
+                "npm": "https://mirrors.cloud.tencent.com/npm", "hf": HF, "go": GOPROXY_CN},
+    "huawei": {"name": "Huawei Cloud", "pip": "https://repo.huaweicloud.com/repository/pypi/simple", "conda": TUNA_CONDA,
+               "npm": "https://repo.huaweicloud.com/repository/npm", "hf": HF, "go": GOPROXY_CN},
+}
+TOOLS = ["pip", "conda", "npm", "hf", "go"]
+LABEL = {"pip": "pip / uv", "conda": "conda", "npm": "npm", "hf": "Hugging Face", "go": "Go modules"}
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def backup(path):
+    if path.exists():
+        b = path.with_name(path.name + time.strftime(".bak-%Y%m%d-%H%M%S"))
+        i = 2
+        while b.exists():
+            b = path.with_name(path.name + time.strftime(".bak-%Y%m%d-%H%M%S") + f"-{i}")
+            i += 1
+        shutil.copy2(path, b)
+        return b
+    return None
+
+
+# ---------------------------------------------------------------- pip
+def pip_get():
+    if os.environ.get("PIP_INDEX_URL"):
+        return os.environ["PIP_INDEX_URL"] + c("  (from $PIP_INDEX_URL)", "2")
+    for p in (PIP_CONF, HOME / ".pip/pip.conf", Path("/etc/pip.conf")):
+        if p.exists():
+            cp = configparser.ConfigParser()
+            try:
+                cp.read(p)
+                if cp.has_option("global", "index-url"):
+                    return cp.get("global", "index-url") + (c(f"  ({p})", "2") if p != PIP_CONF else "")
+            except configparser.Error:
+                pass
+    return None
+
+
+def pip_set(url):
+    cp = configparser.ConfigParser()
+    if PIP_CONF.exists():
+        cp.read(PIP_CONF)
+    b = backup(PIP_CONF)
+    if url:
+        if not cp.has_section("global"):
+            cp.add_section("global")
+        cp.set("global", "index-url", url)
+        host = re.match(r"https?://([^/]+)", url).group(1)
+        cp.set("global", "trusted-host", host)
+        cp.set("global", "timeout", "60")
+    elif cp.has_section("global"):
+        for k in ("index-url", "trusted-host"):
+            cp.remove_option("global", k)
+    PIP_CONF.parent.mkdir(parents=True, exist_ok=True)
+    with open(PIP_CONF, "w") as f:
+        cp.write(f)
+    if (HOME / ".pip/pip.conf").exists():
+        print(c(f"  note: ~/.pip/pip.conf also exists; settings in {PIP_CONF} take precedence.", "2"))
+    return b
+
+
+# ---------------------------------------------------------------- conda
+CONDA_KEYS = ("channels", "default_channels", "custom_channels", "show_channel_urls")
+
+
+def strip_yaml_keys(text, keys):
+    """Remove top-level YAML keys (with their indented/list children) and our managed block."""
+    text = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", "", text, flags=re.S)
+    out, skip = [], False
+    for line in text.splitlines():
+        top = re.match(r"^([A-Za-z_][\w-]*)\s*:", line)
+        if top:
+            skip = top.group(1) in keys
+        elif line.strip() and not line.startswith((" ", "\t", "-")):
+            skip = False
+        if not skip:
+            out.append(line)
+    return "\n".join(out).strip("\n")
+
+
+def conda_get():
+    if not CONDARC.exists():
+        return None
+    m = re.search(r"default_channels:\s*\n\s*-\s*(\S+?)/pkgs/main", CONDARC.read_text())
+    return m.group(1) if m else ("custom (see ~/.condarc)" if "channels" in CONDARC.read_text() else None)
+
+
+CONDA_ORIG = ENV_FILE.parent / "condarc-original-channels.yml"
+
+
+def conda_set(base):
+    old = CONDARC.read_text() if CONDARC.exists() else ""
+    b = backup(CONDARC)
+    if base and BEGIN not in old:
+        # Remember the channel settings we replace, so `mirror reset` can put them back.
+        kept = strip_yaml_keys(old, ())
+        removed = [l for l in kept.splitlines() if l not in strip_yaml_keys(old, CONDA_KEYS).splitlines()]
+        CONDA_ORIG.parent.mkdir(parents=True, exist_ok=True)
+        CONDA_ORIG.write_text("\n".join(removed) + ("\n" if removed else ""))
+    rest = strip_yaml_keys(old, CONDA_KEYS if base else ())
+    if base:
+        block = "\n".join([BEGIN, "channels:", "  - defaults", "show_channel_urls: true", "default_channels:",
+                           f"  - {base}/pkgs/main", f"  - {base}/pkgs/r", f"  - {base}/pkgs/msys2", "custom_channels:",
+                           f"  conda-forge: {base}/cloud", f"  pytorch: {base}/cloud", f"  bioconda: {base}/cloud", END])
+        new = (rest + "\n\n" if rest else "") + block + "\n"
+    else:
+        orig = CONDA_ORIG.read_text().strip("\n") if CONDA_ORIG.exists() else ""
+        new = "\n".join(x for x in (rest, orig) if x) + "\n"
+        CONDA_ORIG.unlink(missing_ok=True)
+    if new.strip():
+        CONDARC.write_text(new)
+    elif CONDARC.exists():
+        CONDARC.unlink()
+    return b
+
+
+# ---------------------------------------------------------------- npm
+def npm_get():
+    if NPMRC.exists():
+        m = re.search(r"^registry\s*=\s*(\S+)", NPMRC.read_text(), re.M)
+        if m:
+            return m.group(1)
+    return None
+
+
+def npm_set(url):
+    lines = NPMRC.read_text().splitlines() if NPMRC.exists() else []
+    b = backup(NPMRC)
+    lines = [l for l in lines if not re.match(r"^registry\s*=", l)]
+    if url:
+        lines.append(f"registry={url.rstrip('/')}/")
+    if lines:
+        NPMRC.write_text("\n".join(lines) + "\n")
+    elif NPMRC.exists():
+        NPMRC.unlink()
+    return b
+
+
+# ---------------------------------------------------------------- env vars (HF_ENDPOINT, GOPROXY)
+ENV_VAR = {"hf": "HF_ENDPOINT", "go": "GOPROXY"}
+
+
+def env_read():
+    vals = {}
+    if ENV_FILE.exists():
+        for k, v in re.findall(r"^export (\w+)=\"?([^\"\n]*)\"?", ENV_FILE.read_text(), re.M):
+            vals[k] = v
+    return vals
+
+
+def env_get(tool):
+    var = ENV_VAR[tool]
+    v = env_read().get(var)
+    cur = os.environ.get(var)
+    if v:
+        return v + ("" if cur == v else c("  (open a new terminal to use it)", "2"))
+    if cur:
+        return cur + c(f"  (from ${var} set elsewhere)", "2")
+    return None
+
+
+def env_set(tool, url):
+    vals = env_read()
+    var = ENV_VAR[tool]
+    if url:
+        vals[var] = url if tool == "hf" else f"{url},direct"
+    else:
+        vals.pop(var, None)
+    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ENV_FILE.write_text("# Written by linux-tools `mirror`. Edit with: mirror use … / mirror reset\n"
+                        + "".join(f'export {k}="{v}"\n' for k, v in vals.items()))
+    for rc in (HOME / ".bashrc", HOME / ".zshrc", HOME / ".profile"):
+        if rc.exists() or rc.name == ".bashrc":
+            text = rc.read_text() if rc.exists() else ""
+            if str(ENV_FILE) not in text:
+                with open(rc, "a") as f:
+                    f.write(("\n" if text and not text.endswith("\n") else "") + SOURCE_LINE + "\n")
+    return None
+
+
+# ---------------------------------------------------------------- commands
+GET = {"pip": pip_get, "conda": conda_get, "npm": npm_get, "hf": lambda: env_get("hf"), "go": lambda: env_get("go")}
+SET = {"pip": pip_set, "conda": conda_set, "npm": npm_set, "hf": lambda u: env_set("hf", u), "go": lambda u: env_set("go", u)}
+FILES = {"pip": PIP_CONF, "conda": CONDARC, "npm": NPMRC, "hf": ENV_FILE, "go": ENV_FILE}
+
+
+def who(url):
+    if not url:
+        return ""
+    for k, p in PROVIDERS.items():
+        if any(isinstance(v, str) and v.startswith("http") and url.split()[0].rstrip("/").startswith(v.rstrip("/")) for v in p.values()):
+            return c(f" ← {k}", "36")
+    return ""
+
+
+def status():
+    print(c(f"{'TOOL':<14} CURRENT SOURCE", "2"))
+    for t in TOOLS:
+        cur = GET[t]()
+        print(f"{LABEL[t]:<14} {cur or c('official default', '2')}{who(cur.split()[0] if cur else '')}")
+    print(c("\nswitch: mirror use tuna   ·   compare speeds: mirror test   ·   undo: mirror reset", "2"))
+
+
+def use(provider, only):
+    p = PROVIDERS[provider]
+    print(f"Switching to {c(provider, '1')} ({p['name']}):")
+    for t in only:
+        b = SET[t](p[t])
+        extra = ""
+        if t == "conda" and p["conda"] == TUNA_CONDA and provider != "tuna":
+            extra = c(f"  ({provider} has no conda mirror; using tuna)", "2")
+        print(f"  {c('✓', '32')} {LABEL[t]:<13} {p[t]}{extra}" + (c(f"  backup: {b}", "2") if b else ""))
+    if any(t in ("hf", "go") for t in only):
+        print(c(f"\nHugging Face/Go use environment variables: open a new terminal, or run:  . {ENV_FILE}", "33"))
+
+
+def reset(only):
+    print("Back to the official sources:")
+    for t in only:
+        b = SET[t](None)
+        print(f"  {c('✓', '32')} {LABEL[t]}" + (c(f"  backup: {b}", "2") if b else ""))
+    if any(t in ("hf", "go") for t in only):
+        print(c("\nOpen a new terminal (or `unset HF_ENDPOINT GOPROXY`) for this shell to forget the old values.", "33"))
+
+
+def probe(url, timeout=6):
+    t = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "linux-tools-mirror"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read(65536)
+        return (time.time() - t) * 1000
+    except Exception:
+        return None
+
+
+def test(show=True):
+    targets = [(k, p["pip"].rstrip("/") + "/pip/") for k, p in PROVIDERS.items()] + [("official", "https://pypi.org/simple/pip/")]
+    if show:
+        print("Measuring download speed from each pip mirror…")
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        times = list(ex.map(lambda t: probe(t[1]), targets))
+    ranked = sorted(((ms, k) for (k, _), ms in zip(targets, times) if ms is not None))
+    if show:
+        for (k, _), ms in sorted(zip(targets, times), key=lambda x: (x[1] is None, x[1] or 0)):
+            print(f"  {k:<9} " + (c(f"{ms:6.0f} ms", "32" if ms < 300 else "33" if ms < 1000 else "31") if ms else c("unreachable", "31")))
+        if ranked:
+            best = next((k for _, k in ranked if k != "official"), None)
+            print(f"\nfastest: {c(ranked[0][1], '1')}" + (f"   →  mirror use {best}" if best and ranked[0][1] != "official" else
+                                                       "  (the official source is fastest here; mirrors aren't needed)"))
+    return ranked
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mirror", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Use fast mirrors in China for pip, conda, npm, Hugging Face and Go.",
+                                 epilog=f"""examples:
+  mirror                       show what each tool currently uses
+  mirror test                  measure which mirror is fastest from here
+  mirror use tuna              switch everything to Tsinghua's mirrors
+  mirror use auto              pick the fastest automatically
+  mirror use aliyun --only pip,npm
+  mirror reset                 back to official sources (reset --only conda for one tool)
+
+providers: {', '.join(PROVIDERS)}
+files changed: {PIP_CONF}, {CONDARC}, {NPMRC}, {ENV_FILE}
+(each one is backed up as *.bak-DATE first; system-wide files are never touched)""")
+    ap.add_argument("action", nargs="?", default="status", choices=["status", "use", "reset", "test", "list"])
+    ap.add_argument("provider", nargs="?", help="mirror provider for `use` (or 'auto')")
+    ap.add_argument("--only", help=f"comma-separated subset of: {','.join(TOOLS)}")
+    a = ap.parse_args()
+    only = TOOLS
+    if a.only:
+        only = [x.strip() for x in a.only.split(",") if x.strip()]
+        bad = [x for x in only if x not in TOOLS]
+        if bad:
+            ap.error(f"unknown tool(s) {bad}; choose from {TOOLS}")
+
+    if a.action == "status":
+        status()
+    elif a.action == "list":
+        for k, p in PROVIDERS.items():
+            print(f"{c(k, '1'):<{8 + (8 if COLOR else 0)}}  {p['name']}\n           pip {p['pip']}\n           conda {p['conda']}  npm {p['npm']}")
+    elif a.action == "test":
+        test()
+    elif a.action == "use":
+        prov = (a.provider or "").lower()
+        if prov == "auto":
+            ranked = [k for _, k in test(show=False) if k != "official"]
+            if not ranked:
+                sys.exit("mirror: no mirror is reachable from here")
+            prov = ranked[0]
+            print(f"fastest from here: {prov}")
+        if prov not in PROVIDERS:
+            ap.error(f"choose a provider: {', '.join(PROVIDERS)} or auto")
+        use(prov, only)
+    elif a.action == "reset":
+        reset(only)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

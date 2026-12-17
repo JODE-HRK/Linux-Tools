@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""gpu: who is using which NVIDIA GPU, pick free GPUs, and wait for free GPUs before running a job."""
+import argparse
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import time
+
+SMI = os.environ.get("NVIDIA_SMI", "nvidia-smi")
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def smi(args):
+    if not shutil.which(SMI):
+        sys.exit("gpu: nvidia-smi not found (no NVIDIA driver on this machine?)")
+    r = subprocess.run([SMI] + args, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"gpu: nvidia-smi failed: {(r.stderr or r.stdout).strip()}")
+    return [[x.strip() for x in line.split(",")] for line in r.stdout.strip().splitlines() if line.strip()]
+
+
+def num(x):
+    try:
+        return float(x)
+    except ValueError:
+        return None
+
+
+def proc(pid):
+    out = {"pid": pid, "user": "?", "cmd": "?", "elapsed": ""}
+    try:
+        out["user"] = pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            out["cmd"] = f.read().replace(b"\0", b" ").decode(errors="replace").strip() or "?"
+        start = float(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19]) / os.sysconf("SC_CLK_TCK")
+        up = float(open("/proc/uptime").read().split()[0])
+        s = int(up - start)
+        out["elapsed"] = f"{s // 86400}d{s % 86400 // 3600}h" if s >= 86400 else f"{s // 3600}h{s % 3600 // 60:02d}m"
+    except (OSError, KeyError, IndexError, ValueError):
+        pass  # other containers / no permission
+    return out
+
+
+def snapshot():
+    gpus = []
+    for p in smi(["--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+                  "--format=csv,noheader,nounits"]):
+        gpus.append({"index": int(p[0]), "uuid": p[1], "name": p[2], "util": num(p[3]) or 0, "mem_used": num(p[4]) or 0,
+                     "mem_total": num(p[5]) or 1, "temp": num(p[6]), "power": num(p[7]), "power_limit": num(p[8]), "procs": []})
+    by_uuid = {g["uuid"]: g for g in gpus}
+    for p in smi(["--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"]):
+        if p[0] in by_uuid and p[1].isdigit():
+            by_uuid[p[0]]["procs"].append(dict(proc(int(p[1])), mem=num(p[2]) or 0))
+    return gpus
+
+
+def is_free(g, max_mem, max_util):
+    return g["mem_used"] <= max_mem and g["util"] <= max_util and not g["procs"]
+
+
+def visible(gpus):
+    """Respect CUDA_VISIBLE_DEVICES if it lists plain indices."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd and all(x.strip().isdigit() for x in cvd.split(",")):
+        allowed = {int(x) for x in cvd.split(",")}
+        return [g for g in gpus if g["index"] in allowed]
+    return gpus
+
+
+def bar(frac, width=14):
+    frac = max(0.0, min(1.0, frac))
+    n = round(frac * width)
+    col = "32" if frac < 0.5 else "33" if frac < 0.85 else "31"
+    return c("█" * n, col) + c("░" * (width - n), "2")
+
+
+def show(gpus, max_mem, max_util):
+    me = pwd.getpwuid(os.getuid()).pw_name
+    for g in gpus:
+        free = is_free(g, max_mem, max_util)
+        tag = c(" FREE ", "30;42") if free else c(" BUSY ", "30;43")
+        mem = g["mem_used"] / g["mem_total"]
+        label = c(f"GPU {g['index']}", "1")
+        print(f"{tag} {label}  {g['name']}  "
+              f"util {bar(g['util'] / 100)} {g['util']:3.0f}%   mem {bar(mem)} {g['mem_used'] / 1024:5.1f}/{g['mem_total'] / 1024:.0f} GiB   "
+              f"{g['temp'] or '-':>3}°C  {g['power'] or 0:.0f}/{g['power_limit'] or 0:.0f} W")
+        for p in g["procs"]:
+            user = c(p["user"], "1;36") if p["user"] == me else p["user"]
+            cmd = p["cmd"] if len(p["cmd"]) <= 70 else p["cmd"][:69] + "…"
+            print(f"        {p['pid']:>8}  {user:<12}  {p['mem'] / 1024:5.1f} GiB  {p['elapsed']:>7}  {cmd}")
+    users = {}
+    for g in gpus:
+        for p in g["procs"]:
+            users.setdefault(p["user"], [0, set()])
+            users[p["user"]][0] += p["mem"]
+            users[p["user"]][1].add(g["index"])
+    nfree = sum(is_free(g, max_mem, max_util) for g in gpus)
+    summary = f"{nfree} of {len(gpus)} GPU(s) free"
+    if users:
+        summary += "  ·  " + ", ".join(f"{u}: {len(v[1])} GPU, {v[0] / 1024:.1f} GiB" for u, v in sorted(users.items(), key=lambda x: -x[1][0]))
+    print(c(summary, "2"))
+
+
+def pick(gpus, n, max_mem, max_util):
+    free = sorted((g for g in gpus if is_free(g, max_mem, max_util)), key=lambda g: (g["mem_used"], g["util"], g["index"]))
+    return sorted(g["index"] for g in free[:n]) if len(free) >= n else None
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="gpu", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Who is using which NVIDIA GPU; pick free GPUs; wait for free GPUs.",
+                                 epilog="""examples:
+  gpu                                   status of all GPUs and who uses them
+  gpu watch                             refresh every 2s (Ctrl+C to stop)
+  gpu free                              print one free GPU index, e.g. 3
+  export CUDA_VISIBLE_DEVICES=$(gpu free -n 2)
+  gpu wait -n 2 -- python train.py      wait until 2 GPUs are free, then run on them
+  gpu mine                              only your own GPU processes
+  gpu --json                            machine-readable
+
+A GPU counts as free when it has no processes, uses <= --max-mem MiB and <= --max-util %.""")
+    ap.add_argument("action", nargs="?", default="status", choices=["status", "watch", "free", "wait", "mine"])
+    ap.add_argument("-n", type=int, default=1, help="number of GPUs for free/wait (default 1)")
+    ap.add_argument("--max-mem", type=float, default=500, help="MiB of memory a 'free' GPU may use (default 500)")
+    ap.add_argument("--max-util", type=float, default=10, help="utilization %% a 'free' GPU may have (default 10)")
+    ap.add_argument("--interval", type=float, default=None, help="seconds between checks for watch (2) / wait (60)")
+    ap.add_argument("--timeout", type=float, default=0, help="wait: give up after this many hours (default: never)")
+    ap.add_argument("--json", action="store_true", help="machine-readable status")
+    argv, cmd = sys.argv[1:], []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+
+    if a.action == "status":
+        gpus = visible(snapshot())
+        if a.json:
+            print(json.dumps(gpus, indent=2))
+        else:
+            show(gpus, a.max_mem, a.max_util)
+    elif a.action == "mine":
+        me = pwd.getpwuid(os.getuid()).pw_name
+        gpus = [dict(g, procs=[p for p in g["procs"] if p["user"] == me]) for g in visible(snapshot())]
+        gpus = [g for g in gpus if g["procs"]]
+        if not gpus:
+            print("You have no processes on any GPU.")
+        else:
+            show(gpus, a.max_mem, a.max_util)
+    elif a.action == "watch":
+        try:
+            while True:
+                gpus = visible(snapshot())
+                sys.stdout.write("\033[H\033[2J" if COLOR else "\n")
+                print(c(time.strftime("%H:%M:%S"), "2") + "  (Ctrl+C to stop)\n")
+                show(gpus, a.max_mem, a.max_util)
+                time.sleep(a.interval or 2)
+        except KeyboardInterrupt:
+            print()
+    elif a.action == "free":
+        got = pick(visible(snapshot()), a.n, a.max_mem, a.max_util)
+        if got is None:
+            print(f"gpu: fewer than {a.n} free GPU(s) right now", file=sys.stderr)
+            sys.exit(1)
+        print(",".join(map(str, got)))
+    elif a.action == "wait":
+        interval, deadline = a.interval or 60, (time.time() + a.timeout * 3600) if a.timeout else None
+        prev, started = None, time.time()
+        print(f"Waiting for {a.n} free GPU(s), checking every {interval:g}s… (Ctrl+C to cancel)", file=sys.stderr)
+        try:
+            while True:
+                got = pick(visible(snapshot()), a.n, a.max_mem, a.max_util)
+                if got and got == prev:  # free on two checks in a row: avoids grabbing a GPU mid-restart
+                    break
+                prev = got
+                if deadline and time.time() > deadline:
+                    sys.exit(f"gpu: no {a.n} free GPU(s) within {a.timeout}h; giving up")
+                time.sleep(interval if not got else min(interval, 10))
+        except KeyboardInterrupt:
+            sys.exit("\ncancelled")
+        ids = ",".join(map(str, got))
+        waited = int(time.time() - started)
+        print(f"GPU(s) {ids} free after {waited // 60}m{waited % 60:02d}s.", file=sys.stderr)
+        if not cmd:
+            print(ids)
+            return
+        print(f"Running with CUDA_VISIBLE_DEVICES={ids}: {' '.join(cmd)}", file=sys.stderr)
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES=ids)
+        try:
+            os.execvpe(cmd[0], cmd, env)
+        except FileNotFoundError:
+            sys.exit(f"gpu: command not found: {cmd[0]}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass

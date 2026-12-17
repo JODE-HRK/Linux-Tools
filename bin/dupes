@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""dupes: find duplicate files (same content) and optionally reclaim the space."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import time
+from collections import defaultdict
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".cache", ".venv", "venv", ".tox"}
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def human(n):
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T"):
+        if n < 1024 or u == "T":
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+
+
+def parse_size(s):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?", s.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError("size like 1M, 100K")
+    return int(float(m.group(1)) * 1024 ** " kmgt".index(m.group(2) or " "))
+
+
+def files(roots, min_size, include_hidden, all_dirs):
+    seen = set()
+    for root in roots:
+        stack = [root]
+        while stack:
+            d = stack.pop()
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                continue
+            for e in entries:
+                if not include_hidden and e.name.startswith("."):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if all_dirs or e.name not in SKIP_DIRS:
+                        stack.append(e.path)
+                elif stat.S_ISREG(st.st_mode) and st.st_size >= min_size:
+                    key = (st.st_dev, st.st_ino)  # hard links are already the same file
+                    if key not in seen:
+                        seen.add(key)
+                        yield e.path, st
+
+
+def digest(path, limit=None):
+    h = hashlib.blake2b(digest_size=20)
+    try:
+        with open(path, "rb") as f:
+            if limit:
+                h.update(f.read(limit))
+            else:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def find_groups(roots, min_size, include_hidden, all_dirs, progress):
+    by_size = defaultdict(list)
+    n = 0
+    for path, st in files(roots, min_size, include_hidden, all_dirs):
+        by_size[st.st_size].append((path, st))
+        n += 1
+        if progress and n % 5000 == 0:
+            sys.stderr.write(f"\rscanned {n} files…")
+    if progress:
+        sys.stderr.write(f"\rscanned {n} files, comparing contents…\n")
+    groups = []
+    for size, items in by_size.items():
+        if len(items) < 2:
+            continue
+        stage = defaultdict(list)  # cheap pass: first 64 KiB
+        for p, st in items:
+            stage[digest(p, 65536)].append((p, st))
+        for k, cand in stage.items():
+            if k is None or len(cand) < 2:
+                continue
+            if size <= 65536:
+                groups.append((size, cand))
+                continue
+            full = defaultdict(list)
+            for p, st in cand:
+                full[digest(p)].append((p, st))
+            groups += [(size, g) for h, g in full.items() if h and len(g) >= 2]
+    groups.sort(key=lambda g: -g[0] * (len(g[1]) - 1))
+    return groups, n
+
+
+def choose_keep(group, rule):
+    if rule == "newest":
+        return max(group, key=lambda x: x[1].st_mtime)
+    if rule == "oldest":
+        return min(group, key=lambda x: x[1].st_mtime)
+    if rule == "shortest":
+        return min(group, key=lambda x: (len(x[0]), x[0]))
+    return min(group, key=lambda x: x[0])  # "first": alphabetical
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="dupes", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Find duplicate files by content.",
+                                 epilog="""examples:
+  dupes ~/Downloads ~/Documents            list duplicate groups, biggest waste first
+  dupes ~/photos --min 1M                  ignore files under 1 MB
+  dupes ~/data --link -n                   preview replacing copies with hard links
+  dupes ~/data --link                      do it: same content, space used once, every path still works
+  dupes ~/Downloads --delete --keep oldest delete extra copies, keeping the oldest one
+
+Files are compared byte-for-byte (BLAKE2 hashes), never by name. Hidden files and
+.git/node_modules/__pycache__/venv are skipped unless --hidden / --all-dirs.""")
+    ap.add_argument("paths", nargs="*", default=["."])
+    ap.add_argument("--min", type=parse_size, default=1, metavar="SIZE", help="ignore files smaller than SIZE (default 1 byte)")
+    ap.add_argument("--hidden", action="store_true", help="include hidden files and folders")
+    ap.add_argument("--all-dirs", action="store_true", help="also look inside .git, node_modules, venv, …")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--delete", action="store_true", help="delete extra copies")
+    g.add_argument("--link", action="store_true", help="replace extra copies with hard links to one copy (same filesystem)")
+    ap.add_argument("--keep", choices=["first", "oldest", "newest", "shortest"], default="first",
+                    help="which copy to keep: first (alphabetical, default), oldest, newest, shortest path")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="show what --delete/--link would do")
+    ap.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    ap.add_argument("--json", action="store_true", help="machine-readable list")
+    a = ap.parse_args()
+
+    roots = [os.path.abspath(os.path.expanduser(p)) for p in a.paths]
+    for r in roots:
+        if not os.path.isdir(r):
+            sys.exit(f"dupes: not a folder: {r}")
+    t0 = time.time()
+    groups, scanned = find_groups(roots, a.min, a.hidden, a.all_dirs, sys.stderr.isatty() and not a.json)
+    waste = sum(size * (len(g) - 1) for size, g in groups)
+
+    if a.json:
+        print(json.dumps([{"size": s, "files": [p for p, _ in g]} for s, g in groups], indent=2))
+        return
+    if not groups:
+        print(f"No duplicates among {scanned} files ({time.time() - t0:.1f}s).")
+        return
+
+    acting = a.delete or a.link
+    for size, g in groups:
+        keep = choose_keep(g, a.keep)
+        print(c(f"{human(size)} × {len(g)}", "1") + c(f"  ({human(size * (len(g) - 1))} reclaimable)", "2"))
+        for p, st in sorted(g, key=lambda x: x[0]):
+            mark = c("  keep ", "32") if acting and p == keep[0] else (c("  link ", "33") if a.link else c("  del  ", "31")) if acting else "  "
+            print(f"{mark}{p}")
+    print(c(f"\n{len(groups)} group(s), {sum(len(g) - 1 for _, g in groups)} extra copies, "
+            f"{human(waste)} reclaimable · {scanned} files scanned in {time.time() - t0:.1f}s", "1"))
+
+    if not acting:
+        print(c("To reclaim: add --link (keeps every path) or --delete --keep oldest|newest|first.", "2"))
+        return
+    if a.dry_run:
+        print("Dry run: nothing changed.")
+        return
+    if not a.yes:
+        if not sys.stdin.isatty():
+            sys.exit("dupes: refusing to change files without a terminal; add -y to confirm.")
+        verb = "Replace the marked copies with hard links" if a.link else "DELETE the marked copies"
+        if input(f"{verb}? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Nothing changed.")
+            return
+    done = saved = failed = 0
+    for size, g in groups:
+        keep_path, keep_st = choose_keep(g, a.keep)
+        if digest(keep_path) is None:
+            continue
+        for p, st in g:
+            if p == keep_path:
+                continue
+            try:
+                cur = os.stat(p, follow_symlinks=False)
+                if cur.st_size != size or cur.st_mtime != st.st_mtime:
+                    print(f"skipped (changed since scan): {p}")
+                    continue
+                if a.link:
+                    if cur.st_dev != keep_st.st_dev:
+                        print(f"skipped (other filesystem): {p}")
+                        continue
+                    tmp = p + ".dupes-tmp"
+                    os.link(keep_path, tmp)
+                    os.replace(tmp, p)
+                else:
+                    os.remove(p)
+                done += 1
+                saved += size
+            except OSError as e:
+                failed += 1
+                print(c(f"failed: {p}: {e.strerror}", "31"))
+    print(c(f"✓ {'linked' if a.link else 'deleted'} {done} file(s), freed {human(saved)}" + (f", {failed} failed" if failed else ""), "32"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        sys.exit(130)

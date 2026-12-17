@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""notify: run a command and get a message (phone, chat, desktop) when it finishes; or just send a message."""
+import argparse
+import json
+import os
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+CONF = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "linux-tools" / "notify.conf"
+
+# name: (config keys, description)
+CHANNELS = {
+    "ntfy": (["NOTIFY_NTFY_TOPIC", "NOTIFY_NTFY_SERVER"], "ntfy.sh push to phone/desktop (free, no account): pick a hard-to-guess topic"),
+    "telegram": (["NOTIFY_TELEGRAM_TOKEN", "NOTIFY_TELEGRAM_CHAT_ID"], "Telegram bot (token from @BotFather, chat id from @userinfobot)"),
+    "feishu": (["NOTIFY_FEISHU_WEBHOOK"], "Feishu/Lark group bot webhook URL"),
+    "wecom": (["NOTIFY_WECOM_WEBHOOK"], "WeCom (企业微信) group bot webhook URL"),
+    "dingtalk": (["NOTIFY_DINGTALK_WEBHOOK"], "DingTalk group bot webhook URL (add a keyword like 'notify' in its security settings)"),
+    "bark": (["NOTIFY_BARK_KEY", "NOTIFY_BARK_SERVER"], "Bark iOS app key"),
+    "pushplus": (["NOTIFY_PUSHPLUS_TOKEN"], "PushPlus token (WeChat messages)"),
+    "serverchan": (["NOTIFY_SERVERCHAN_KEY"], "ServerChan SendKey (WeChat messages)"),
+    "slack": (["NOTIFY_SLACK_WEBHOOK"], "Slack incoming webhook URL"),
+    "discord": (["NOTIFY_DISCORD_WEBHOOK"], "Discord channel webhook URL"),
+    "webhook": (["NOTIFY_WEBHOOK_URL"], "any URL; receives JSON {title, message, ok, exit_code, host, duration_s}"),
+}
+
+
+def load_conf():
+    conf = {}
+    if CONF.exists():
+        for line in CONF.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip().strip('"').strip("'")
+    conf.update({k: v for k, v in os.environ.items() if k.startswith("NOTIFY_")})
+    return conf
+
+
+def post(url, data=None, form=None, timeout=10):
+    if form is not None:
+        body, ctype = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
+    else:
+        body, ctype = json.dumps(data).encode(), "application/json"
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype, "User-Agent": "linux-tools-notify"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        resp = r.read().decode(errors="replace")
+    # Chat bots answer 200 with an error code in the body.
+    try:
+        j = json.loads(resp)
+        code = j.get("errcode", j.get("code", j.get("StatusCode", 0)))
+        if code not in (0, 200, None) and not j.get("ok", False):
+            raise RuntimeError(j.get("errmsg") or j.get("msg") or j.get("message") or str(j)[:200])
+    except (ValueError, AttributeError):
+        pass
+
+
+def send_channel(name, conf, title, msg, meta):
+    text = f"{title}\n{msg}".strip()
+    if name == "ntfy":
+        server = conf.get("NOTIFY_NTFY_SERVER") or "https://ntfy.sh"
+        post(server.rstrip("/"), {"topic": conf["NOTIFY_NTFY_TOPIC"], "title": title, "message": msg or title,
+                                  "tags": ["white_check_mark" if meta.get("ok", True) else "x"]})
+    elif name == "telegram":
+        post(f"https://api.telegram.org/bot{conf['NOTIFY_TELEGRAM_TOKEN']}/sendMessage",
+             {"chat_id": conf["NOTIFY_TELEGRAM_CHAT_ID"], "text": text})
+    elif name == "feishu":
+        post(conf["NOTIFY_FEISHU_WEBHOOK"], {"msg_type": "text", "content": {"text": text}})
+    elif name in ("wecom", "dingtalk"):
+        post(conf[CHANNELS[name][0][0]], {"msgtype": "text", "text": {"content": text}})
+    elif name == "bark":
+        server = conf.get("NOTIFY_BARK_SERVER") or "https://api.day.app"
+        post(f"{server.rstrip('/')}/{conf['NOTIFY_BARK_KEY']}", {"title": title, "body": msg or title})
+    elif name == "pushplus":
+        post("https://www.pushplus.plus/send", {"token": conf["NOTIFY_PUSHPLUS_TOKEN"], "title": title,
+                                                "content": msg or title, "template": "txt"})
+    elif name == "serverchan":
+        post(f"https://sctapi.ftqq.com/{conf['NOTIFY_SERVERCHAN_KEY']}.send", form={"title": title[:32], "desp": msg})
+    elif name == "slack":
+        post(conf["NOTIFY_SLACK_WEBHOOK"], {"text": text})
+    elif name == "discord":
+        post(conf["NOTIFY_DISCORD_WEBHOOK"], {"content": text[:1900]})
+    elif name == "webhook":
+        post(conf["NOTIFY_WEBHOOK_URL"], dict(meta, title=title, message=msg))
+
+
+def configured(conf):
+    return [n for n, (keys, _) in CHANNELS.items() if conf.get(keys[0])]
+
+
+def desktop(title, msg, ok):
+    if shutil.which("notify-send") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        subprocess.run(["notify-send", "-u", "normal" if ok else "critical", title, msg[-500:]], capture_output=True)
+        return True
+    return False
+
+
+def send(title, msg, meta, conf, quiet=False):
+    sent, errors = [], []
+    for name in configured(conf):
+        try:
+            send_channel(name, conf, title, msg, meta)
+            sent.append(name)
+        except Exception as e:  # report and keep going with the other channels
+            errors.append(f"{name}: {e}")
+    if desktop(title, msg, meta.get("ok", True)):
+        sent.append("desktop")
+    if sys.stderr.isatty():
+        sys.stderr.write("\a")
+    if not quiet:
+        if sent:
+            print(f"notify: sent via {', '.join(sent)}", file=sys.stderr)
+        elif not errors:
+            print("notify: no channel configured, so only the terminal bell rang. Set one up with:  notify --setup",
+                  file=sys.stderr)
+    for e in errors:
+        print(f"notify: failed to send via {e}", file=sys.stderr)
+    return not errors
+
+
+def fmt_dur(s):
+    s = int(s)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def run_cmd(cmd, tail_n):
+    """Run cmd, passing output through; keep the last tail_n lines if asked."""
+    start = time.time()
+    tail = deque(maxlen=tail_n or 1)
+    try:
+        if tail_n:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+            buf = b""
+            while True:
+                chunk = p.stdout.read(4096)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.flush()
+                buf += chunk
+                *lines, buf = buf.split(b"\n")
+                tail.extend(l.decode(errors="replace").rstrip("\r").split("\r")[-1] for l in lines)
+            if buf:
+                tail.append(buf.decode(errors="replace"))
+            rc = p.wait()
+        else:
+            p = subprocess.Popen(cmd)
+            rc = p.wait()
+    except FileNotFoundError:
+        print(f"notify: command not found: {cmd[0]}", file=sys.stderr)
+        return 127, 0, []
+    except KeyboardInterrupt:
+        p.send_signal(signal.SIGINT)
+        rc = p.wait()
+    return rc, time.time() - start, list(tail) if tail_n else []
+
+
+def wait_pid(pid):
+    start = time.time()
+    try:
+        cmdline = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        sys.exit(f"notify: no process with PID {pid}")
+    print(f"notify: waiting for PID {pid} ({cmdline[:80]}) to finish…", file=sys.stderr)
+    while os.path.exists(f"/proc/{pid}"):
+        try:
+            st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+            if st == "Z":
+                break
+        except OSError:
+            break
+        time.sleep(2)
+    return cmdline, time.time() - start
+
+
+def setup():
+    conf = load_conf()
+    print("Pick where notifications should go (you can set up several; run --setup again to add more):\n")
+    names = list(CHANNELS)
+    for i, n in enumerate(names, 1):
+        mark = " (configured)" if n in configured(conf) else ""
+        print(f"  {i:2}) {n:<11} {CHANNELS[n][1]}{mark}")
+    choice = input("\nNumber: ").strip()
+    if not choice.isdigit() or not 1 <= int(choice) <= len(names):
+        sys.exit("Nothing changed.")
+    name = names[int(choice) - 1]
+    values = {}
+    for key in CHANNELS[name][0]:
+        optional = key.endswith("_SERVER")
+        v = input(f"{key}{' (optional, Enter to skip)' if optional else ''}: ").strip()
+        if v:
+            values[key] = v
+        elif not optional:
+            sys.exit("Nothing changed.")
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    lines = [l for l in (CONF.read_text().splitlines() if CONF.exists() else ["# notify settings (KEY=VALUE). Env vars override."])
+             if l.split("=", 1)[0].strip() not in values]
+    CONF.write_text("\n".join(lines + [f"{k}={v}" for k, v in values.items()]) + "\n")
+    os.chmod(CONF, 0o600)
+    print(f"Saved to {CONF}. Sending a test message…")
+    ok = send("✓ notify is set up", f"Test message from {socket.gethostname()}", {"ok": True}, load_conf())
+    sys.exit(0 if ok else 1)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="notify", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Run a command and get notified when it finishes; or send a message.",
+                                 epilog=f"""examples:
+  notify --setup                          choose where messages go (phone, WeChat, Feishu, Telegram…)
+  notify -- python train.py --epochs 100  run, then notify with duration and exit status
+  notify --tail 20 -- make                include the last 20 output lines in the message
+  notify --pid 12345                      forgot? notify when an already-running process ends
+  notify --min-time 300 -- ./build.sh     only notify if it took 5+ minutes
+  notify "backup finished"                just send a message (e.g. at the end of a script)
+  long_job; notify "done: $?"             works after any command
+
+channels: {', '.join(CHANNELS)}, plus desktop pop-ups and the terminal bell.
+settings: {CONF}  (or NOTIFY_* environment variables)""")
+    ap.add_argument("message", nargs="*", help="message to send (when not running a command)")
+    ap.add_argument("--title", help="custom title")
+    ap.add_argument("--tail", type=int, default=0, metavar="N", help="include the last N output lines")
+    ap.add_argument("--pid", type=int, help="wait for this running process, then notify")
+    ap.add_argument("--only-fail", action="store_true", help="only notify when the command fails")
+    ap.add_argument("--min-time", type=float, default=0, metavar="SECONDS", help="only notify if it ran at least this long")
+    ap.add_argument("--setup", action="store_true", help="configure a notification channel")
+    ap.add_argument("--list", action="store_true", help="show configured channels")
+    argv, cmd = sys.argv[1:], []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    host = socket.gethostname()
+
+    if a.setup:
+        return setup()
+    conf = load_conf()
+    if a.list:
+        ch = configured(conf)
+        print("configured: " + (", ".join(ch) if ch else "none (run: notify --setup)"))
+        return
+    if cmd:
+        label = shlex.join(cmd)
+        rc, dur, tail = run_cmd(cmd, a.tail)
+        ok = rc == 0
+        if (a.only_fail and ok) or dur < a.min_time:
+            sys.exit(rc)
+        title = a.title or f"{'✓ finished' if ok else f'✗ failed (exit {rc})'}: {label[:60]} · {host} · {fmt_dur(dur)}"
+        msg = f"$ {label}\nexit {rc} after {fmt_dur(dur)} on {host}, {time.strftime('%Y-%m-%d %H:%M')}"
+        if tail:
+            msg += "\n\n" + "\n".join(tail)
+        send(title, msg, {"ok": ok, "exit_code": rc, "host": host, "duration_s": round(dur, 1), "command": label}, conf)
+        sys.exit(rc)
+    if a.pid:
+        label, dur = wait_pid(a.pid)
+        title = a.title or f"✓ process {a.pid} ended · {host}"
+        send(title, f"{label}\nwatched for {fmt_dur(dur)}", {"ok": True, "host": host, "pid": a.pid, "duration_s": round(dur, 1)}, conf)
+        return
+    if a.message or a.title:
+        msg = " ".join(a.message)
+        ok = send(a.title or msg, f"{host} · {time.strftime('%Y-%m-%d %H:%M')}" if not a.title else msg, {"ok": True, "host": host}, conf)
+        sys.exit(0 if ok else 1)
+    ap.print_help()
+
+
+if __name__ == "__main__":
+    main()

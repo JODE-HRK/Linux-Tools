@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""bgrun: run long jobs in the background (they survive logout/SSH disconnect), with logs and status."""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path(os.environ.get("BGRUN_DIR") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "bgrun")
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def die(msg):
+    sys.exit(f"bgrun: {msg}")
+
+
+def meta_path(name):
+    return HOME / f"{name}.json"
+
+
+def load(name):
+    p = meta_path(name)
+    if not p.exists():
+        die(f"no job named '{name}'. See: bgrun ls")
+    return json.loads(p.read_text())
+
+
+def jobs():
+    return [json.loads(p.read_text()) for p in sorted(HOME.glob("*.json"), key=lambda p: p.stat().st_mtime)] if HOME.is_dir() else []
+
+
+def alive(job):
+    """True if the job's process group still has a live process started by us."""
+    try:
+        with open(f"/proc/{job['pid']}/stat") as f:
+            st = f.read().rsplit(")", 1)[1].split()
+        return st[0] != "Z" and int(st[19]) == job.get("starttime", int(st[19]))
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+def exit_code(job):
+    p = HOME / f"{job['name']}.exit"
+    try:
+        return int(p.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def ended_at(job):
+    p = HOME / f"{job['name']}.exit"
+    return p.stat().st_mtime if p.exists() else None
+
+
+def fmt_dur(s):
+    s = int(s)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    if s < 86400:
+        return f"{s // 3600}h{s % 3600 // 60:02d}m"
+    return f"{s // 86400}d{s % 86400 // 3600}h"
+
+
+def status(job):
+    if alive(job):
+        return "running", c("running", "32"), time.time() - job["started"]
+    rc = exit_code(job)
+    end = ended_at(job) or time.time()
+    if rc is None:
+        return "killed", c("stopped", "33"), end - job["started"]
+    if rc == 0:
+        return "done", "done ✓", end - job["started"]
+    return "failed", c(f"failed (exit {rc})", "31"), end - job["started"]
+
+
+def auto_name(cmd):
+    skip = {"python", "python3", "bash", "sh", "zsh", "node", "uv", "poetry", "conda", "torchrun", "accelerate",
+            "deepspeed", "nohup", "env", "run", "exec", "sudo", "time", "nice", "launch"}
+    base = None
+    for i, x in enumerate(cmd):
+        if x == "-m" and i + 1 < len(cmd):
+            base = cmd[i + 1].rsplit(".", 1)[-1]
+            break
+        if x == "-c":
+            base = Path(cmd[0]).name
+            break
+        if x.startswith("-") or "=" in x or Path(x).name in skip:
+            continue
+        base = Path(x).stem
+        break
+    base = re.sub(r"[^A-Za-z0-9_.-]+", "-", base or Path(cmd[0]).name).strip("-")[:40] or "job"
+    name, i = base, 2
+    while meta_path(name).exists():
+        name, i = f"{base}-{i}", i + 1
+    return name
+
+
+def start(name, cmd, cwd, notify_done, replace=False):
+    HOME.mkdir(parents=True, exist_ok=True)
+    if name and meta_path(name).exists():
+        old = load(name)
+        if alive(old):
+            die(f"'{name}' is still running. Stop it first: bgrun kill {name}")
+        if not replace:
+            die(f"a finished job named '{name}' exists. Remove it (bgrun rm {name}) or use --replace.")
+        cleanup(old)
+    name = name or auto_name(cmd)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+        die("name may only use letters, digits, '.', '_' and '-'")
+    log, exitf = HOME / f"{name}.log", HOME / f"{name}.exit"
+    exitf.unlink(missing_ok=True)
+    label = shlex.join(cmd)
+    # The wrapper records the exit code; optionally calls `notify` when done.
+    wrapper = '"$@"; rc=$?; echo $rc > "$BGRUN_EXIT"; '
+    if notify_done:
+        wrapper += ('if command -v notify >/dev/null; then notify --title "$( [ $rc = 0 ] && echo "✓ done" || echo "✗ failed (exit $rc)"): '
+                    '$BGRUN_NAME on $(hostname)" "$BGRUN_LABEL"; fi; ')
+    wrapper += "exit $rc"
+    env = dict(os.environ, BGRUN_EXIT=str(exitf), BGRUN_NAME=name, BGRUN_LABEL=label, PYTHONUNBUFFERED="1")
+    with open(log, "ab") as lf:
+        lf.write(f"\n===== bgrun {name} started {datetime.now():%Y-%m-%d %H:%M:%S} in {cwd}\n===== $ {label}\n".encode())
+        lf.flush()
+        p = subprocess.Popen(["bash", "-c", wrapper, "bgrun"] + cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                             stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        st = int(open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        st = None
+    job = {"name": name, "pid": p.pid, "starttime": st, "cmd": cmd, "cwd": cwd, "started": time.time(),
+           "log": str(log), "notify": notify_done}
+    meta_path(name).write_text(json.dumps(job, indent=2))
+    time.sleep(0.3)
+    if not alive(job) and exit_code(job) not in (None, 0):
+        print(c(f"✗ {name} exited immediately (exit {exit_code(job)}). Last output:", "31"))
+        print("".join(open(log, errors="replace").readlines()[-10:]))
+        return
+    print(f"{c('✓', '32')} started {c(name, '1')} (PID {p.pid}). It keeps running after you log out.")
+    print(f"  output: bgrun log {name} -f   ·   status: bgrun ls   ·   stop: bgrun kill {name}")
+
+
+def cleanup(job):
+    for ext in ("json", "log", "exit"):
+        (HOME / f"{job['name']}.{ext}").unlink(missing_ok=True)
+
+
+def cmd_ls(all_):
+    js = jobs()
+    if not all_:
+        cutoff = time.time() - 7 * 86400
+        js = [j for j in js if alive(j) or (ended_at(j) or j["started"]) > cutoff]
+    if not js:
+        print("No background jobs. Start one with:  bgrun -- your command")
+        return
+    rows = [("NAME", "STATUS", "TIME", "STARTED", "PID", "COMMAND")]
+    for j in js:
+        _, label, dur = status(j)
+        cmd = " ".join(shlex.join(j["cmd"]).split())
+        rows.append((j["name"], label, fmt_dur(dur), datetime.fromtimestamp(j["started"]).strftime("%m-%d %H:%M"),
+                     str(j["pid"]), cmd if len(cmd) <= 60 else cmd[:59] + "…"))
+    vis = lambda s: len(re.sub(r"\033\[[0-9;]*m", "", s))
+    w = [max(vis(r[i]) for r in rows) for i in range(5)]
+    for i, r in enumerate(rows):
+        line = "  ".join(x + " " * (w[k] - vis(x)) for k, x in enumerate(r[:5])) + "  " + r[5]
+        print(c(line, "2") if i == 0 else line)
+
+
+def cmd_kill(name, force):
+    j = load(name)
+    if not alive(j):
+        print(f"{name} isn't running.")
+        return
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    try:
+        os.killpg(j["pid"], sig)
+    except ProcessLookupError:
+        pass
+    for _ in range(50):
+        if not alive(j):
+            print(f"Stopped {name}.")
+            return
+        time.sleep(0.2)
+    print(f"{name} is still running after 10s. Force it: bgrun kill {name} --force")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="bgrun", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Run long jobs in the background. They survive logout and SSH disconnects.",
+                                 epilog=f"""examples:
+  bgrun -- python train.py --lr 3e-4         start (name picked from the command: "train")
+  bgrun -n exp1 --notify -- python train.py  named job; message via `notify` when it ends
+  bgrun ls                                   list jobs (running, done, failed)
+  bgrun log exp1 -f                          follow output (Ctrl+C stops following, not the job)
+  bgrun kill exp1                            stop a job (and everything it started)
+  bgrun restart exp1                         run the same command again
+  bgrun rm exp1   |   bgrun clean            forget one job / all finished jobs
+
+job files live in {HOME}""")
+    ap.add_argument("action", nargs="?", choices=["ls", "log", "kill", "rm", "clean", "restart", "status"],
+                    help="what to do (omit and give a command after -- to start a job)")
+    ap.add_argument("name", nargs="?", help="job name")
+    ap.add_argument("-n", "--name", dest="new_name", help="name for a new job")
+    ap.add_argument("-C", "--cwd", default=None, help="working directory for a new job (default: current)")
+    ap.add_argument("--notify", action="store_true", help="send a message with `notify` when the job ends")
+    ap.add_argument("--replace", action="store_true", help="reuse the name of a finished job")
+    ap.add_argument("-f", "--follow", action="store_true", help="log: keep showing new output")
+    ap.add_argument("-l", "--lines", type=int, default=40, help="log: lines to show (default 40)")
+    ap.add_argument("--force", action="store_true", help="kill: SIGKILL")
+    ap.add_argument("-a", "--all", action="store_true", help="ls: include jobs that ended over a week ago")
+    argv, cmd = sys.argv[1:], []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+
+    if cmd:
+        if a.action:
+            ap.error("give either an action or a command after --, not both")
+        if a.notify and not shutil.which("notify"):
+            print("note: `notify` isn't installed, so --notify will do nothing.", file=sys.stderr)
+        return start(a.new_name, cmd, os.path.abspath(a.cwd or os.getcwd()), a.notify, a.replace)
+    act = a.action or "ls"
+    if act in ("log", "kill", "rm", "restart", "status") and not a.name:
+        ap.error(f"{act} needs a job name (see: bgrun ls)")
+    if act == "ls":
+        cmd_ls(a.all)
+    elif act == "status":
+        j = load(a.name)
+        _, label, dur = status(j)
+        print(f"{c(j['name'], '1')}: {label}, {fmt_dur(dur)}\n  $ {shlex.join(j['cmd'])}\n  in {j['cwd']}\n  log {j['log']}")
+        sys.exit(0 if status(j)[0] in ("running", "done") else 1)
+    elif act == "log":
+        j = load(a.name)
+        if a.follow:
+            # --pid makes tail stop by itself when the job ends
+            tail = ["tail", "-n", str(a.lines)] + ([f"--pid={j['pid']}", "-f"] if alive(j) else []) + [j["log"]]
+            try:
+                subprocess.call(tail)
+            except KeyboardInterrupt:
+                pass
+            if not alive(j):
+                print(c(f"── {j['name']}: {status(j)[1]}", "2"))
+        else:
+            subprocess.call(["tail", "-n", str(a.lines), j["log"]])
+    elif act == "kill":
+        cmd_kill(a.name, a.force)
+    elif act == "rm":
+        j = load(a.name)
+        if alive(j):
+            die(f"'{a.name}' is still running. Stop it first: bgrun kill {a.name}")
+        cleanup(j)
+        print(f"Removed {a.name} and its log.")
+    elif act == "clean":
+        gone = [j["name"] for j in jobs() if not alive(j)]
+        for n in gone:
+            cleanup(load(n))
+        print(f"Removed {len(gone)} finished job(s)." if gone else "No finished jobs.")
+    elif act == "restart":
+        j = load(a.name)
+        if alive(j):
+            cmd_kill(a.name, False)
+        start(a.name, j["cmd"], j["cwd"], j.get("notify", False), replace=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass

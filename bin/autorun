@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+"""autorun: start programs automatically at boot or on a schedule, on Linux.
+
+Uses systemd services and timers when available, cron otherwise.
+Run `autorun` with no arguments for a guided setup, or `autorun --help`.
+"""
+import argparse
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+VERSION = "1.0.0"
+PREFIX = "autorun-"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+CMD_MARK = "# --- command (everything below runs) ---"
+CRON_OFF = "#autorun-paused# "
+TTY = sys.stdout.isatty()
+
+
+# ---------------------------------------------------------------- helpers
+def die(msg, code=1):
+    print(f"autorun: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"note: {msg}", file=sys.stderr)
+
+
+def bold(s):
+    return f"\033[1m{s}\033[0m" if TTY else s
+
+
+def color(s, c):
+    codes = {"green": 32, "red": 31, "yellow": 33, "dim": 2}
+    return f"\033[{codes[c]}m{s}\033[0m" if TTY else s
+
+
+def sh(cmd, check=True, input=None):
+    r = subprocess.run(cmd, text=True, capture_output=True, input=input)
+    if check and r.returncode != 0:
+        die(f"`{shlex.join(cmd)}` failed:\n{(r.stderr or r.stdout).strip()}")
+    return r
+
+
+# ---------------------------------------------------------------- schedules
+UNIT_SECS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+UNIT_WORDS = r"(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?)"
+DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+DAY_TOKEN = r"(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*"
+
+
+class Schedule:
+    """kind: 'interval' (systemd value is a timespan) or 'calendar' (an OnCalendar expression)."""
+
+    def __init__(self, text, kind, systemd, cron, human, seconds=None):
+        self.text, self.kind, self.systemd, self.cron, self.human, self.seconds = text, kind, systemd, cron, human, seconds
+
+
+def fmt_secs(n):
+    for unit, s in (("w", 604800), ("d", 86400), ("h", 3600), ("min", 60)):
+        if n % s == 0:
+            return f"{n // s}{unit}"
+    return f"{n}s"
+
+
+def interval_to_cron(n):
+    if n % 60:
+        return None
+    mins = n // 60
+    if mins < 60 and 60 % mins == 0:
+        return "* * * * *" if mins == 1 else f"*/{mins} * * * *"
+    if mins % 60 == 0:
+        hrs = mins // 60
+        if hrs < 24 and 24 % hrs == 0:
+            return "0 * * * *" if hrs == 1 else f"0 */{hrs} * * *"
+        if hrs == 24:
+            return "0 0 * * *"
+        if hrs == 168:
+            return "0 0 * * 0"
+    return None
+
+
+def cron_to_calendar(expr):
+    """Translate a 5-field cron expression into a systemd OnCalendar expression."""
+    mi, ho, dom, mon, dow = expr.split()
+    if re.search(r"[a-z]", mi + ho + dom + mon):
+        raise ValueError("use numbers for minute, hour, day and month in cron expressions")
+
+    def conv(f, start):
+        f = f.replace("*/", f"{start}/")
+        return re.sub(r"(\d+)-(\d+)", r"\1..\2", f)
+
+    def day(tok):
+        if tok.isdigit():
+            n = int(tok)
+            if n > 7:
+                raise ValueError(f"bad weekday {tok}")
+            return DAYS[n % 7].capitalize()
+        if tok[:3] in DAYS:
+            return tok[:3].capitalize()
+        raise ValueError(f"bad weekday {tok}")
+
+    days = ""
+    if dow != "*":
+        if "/" in dow:
+            raise ValueError("step values (/) in the weekday field aren't supported")
+        parts = []
+        for p in dow.split(","):
+            a, _, b = p.partition("-")
+            parts.append(f"{day(a)}..{day(b)}" if b else day(a))
+        days = ",".join(parts) + " "
+    if dom != "*" and dow != "*":
+        warn("cron runs when EITHER day-of-month or weekday matches; systemd requires BOTH.")
+    return f"{days}*-{conv(mon, 1)}-{conv(dom, 1)} {conv(ho, 0)}:{conv(mi, 0)}:00"
+
+
+def parse_time(hh, mm, ampm):
+    h, m = int(hh), int(mm or 0)
+    if ampm:
+        if not 1 <= h <= 12:
+            raise ValueError("with am/pm the hour must be 1-12")
+        h = h % 12 + (12 if ampm == "pm" else 0)
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError("invalid time of day")
+    return h, m
+
+
+def parse_schedule(text):
+    t = " ".join(text.strip().lower().split())
+    if not t:
+        raise ValueError("empty schedule")
+
+    m = re.fullmatch(r"(?:every\s+)?(\d+)\s*" + UNIT_WORDS, t) or re.fullmatch(r"every\s+()(minute|hour|day|week)", t)
+    if m:
+        n = int(m.group(1) or 1) * UNIT_SECS[m.group(2)[0]]
+        if n < 10:
+            raise ValueError("intervals shorter than 10 seconds aren't supported")
+        return Schedule(text, "interval", fmt_secs(n), interval_to_cron(n), f"every {fmt_secs(n)}", n)
+
+    named = {"minutely": "* * * * *", "hourly": "0 * * * *", "daily": "0 0 * * *", "weekly": "0 0 * * 1",
+             "monthly": "0 0 1 * *", "yearly": "0 0 1 1 *"}
+    if t in named:
+        return Schedule(text, "calendar", t, named[t], t)
+
+    m = re.fullmatch(r"(?:(every day|daily|weekdays|weekends|" + DAY_TOKEN + r"(?:\s*(?:,|and|&)\s*" + DAY_TOKEN +
+                     r")*)\s+)?(at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", t)
+    if m and (m.group(2) or m.group(4) or m.group(5)):
+        h, mi = parse_time(m.group(3), m.group(4), m.group(5))
+        spec = m.group(1) or "daily"
+        if spec in ("daily", "every day"):
+            sd, cr, label = "", "*", "daily"
+        elif spec == "weekdays":
+            sd, cr, label = "Mon..Fri ", "1-5", "weekdays"
+        elif spec == "weekends":
+            sd, cr, label = "Sat,Sun ", "6,0", "weekends"
+        else:
+            toks = [x[:3] for x in re.split(r"\s*(?:,|and|&)\s*", spec)]
+            if any(x not in DAYS for x in toks):
+                raise ValueError(f"unknown day in '{spec}'")
+            sd = ",".join(x.capitalize() for x in toks) + " "
+            cr = ",".join(str(DAYS.index(x)) for x in toks)
+            label = ",".join(x.capitalize() for x in toks)
+        return Schedule(text, "calendar", f"{sd}*-*-* {h:02d}:{mi:02d}:00", f"{mi} {h} * * {cr}", f"{label} at {h:02d}:{mi:02d}")
+
+    if re.fullmatch(r"[\d*/,\-a-z]+(?: [\d*/,\-a-z]+){4}", t):
+        return Schedule(text, "calendar", cron_to_calendar(t), t, f"cron '{t}'")
+
+    # Anything else is taken as a native systemd OnCalendar expression and validated later.
+    return Schedule(text, "calendar", text.strip(), None, text.strip())
+
+
+def check_calendar(expr):
+    """Validate an OnCalendar expression with systemd-analyze; return the next run as text."""
+    if not shutil.which("systemd-analyze"):
+        return None
+    r = sh(["systemd-analyze", "calendar", "--iterations=1", expr], check=False)
+    if r.returncode != 0:
+        raise ValueError("not a schedule autorun understands. Examples: 'every 15m', 'daily 08:00', "
+                         "'weekdays 9am', 'mon,fri 18:30', '*/5 * * * *', 'Sat *-*-1..7 10:00'")
+    m = re.search(r"Next elapse:\s*(.+)", r.stdout)
+    return m.group(1).strip() if m else None
+
+
+# ---------------------------------------------------------------- context
+class Ctx:
+    def __init__(self, system, backend=None):
+        self.system = system
+        home = Path.home()
+        if system:
+            self.data, self.logs, self.units = Path("/var/lib/autorun"), Path("/var/log/autorun"), Path("/etc/systemd/system")
+            self.ctl, self.jctl = ["systemctl"], ["journalctl"]
+        else:
+            self.data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share") / "autorun"
+            self.logs = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "autorun"
+            self.units = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "systemd/user"
+            self.ctl, self.jctl = ["systemctl", "--user"], ["journalctl", "--user"]
+        self.forced = backend if backend in ("systemd", "cron") else None
+
+    def default_backend(self):
+        if self.forced == "systemd" and not systemd_ok(self.system):
+            die("systemd isn't available for this scope" + ("" if self.system else " (no user session bus; try --system with sudo)"))
+        if self.forced == "cron" and not shutil.which("crontab"):
+            die("crontab isn't installed")
+        if self.forced:
+            return self.forced
+        if systemd_ok(self.system):
+            return "systemd"
+        if shutil.which("crontab"):
+            return "cron"
+        die("neither systemd nor cron is available on this machine")
+
+    def script(self, name):
+        return self.data / f"{name}.sh"
+
+    def meta(self, name):
+        return self.data / f"{name}.json"
+
+    def log(self, name):
+        return self.logs / f"{name}.log"
+
+
+def systemd_ok(system):
+    if not shutil.which("systemctl") or not Path("/run/systemd/system").is_dir():
+        return False
+    return system or sh(["systemctl", "--user", "show-environment"], check=False).returncode == 0
+
+
+def load(ctx, name, must=True):
+    p = ctx.meta(name)
+    if not p.exists():
+        if must:
+            die(f"no job named '{name}'. See: autorun list" + ("" if ctx.system else "  (system jobs: sudo autorun list)"))
+        return None
+    return json.loads(p.read_text())
+
+
+def all_jobs(ctx):
+    return [json.loads(p.read_text()) for p in sorted(ctx.data.glob("*.json"))] if ctx.data.is_dir() else []
+
+
+def save(ctx, job):
+    ctx.data.mkdir(parents=True, exist_ok=True)
+    ctx.meta(job["name"]).write_text(json.dumps(job, indent=2) + "\n")
+
+
+def write_script(ctx, job):
+    lines = ["#!/bin/bash -l",
+             f"# Managed by autorun: job \"{job['name']}\". Change it with: autorun edit {job['name']}",
+             f"cd -- {shlex.quote(job['workdir'])} || exit 1"]
+    lines += [f"export {k}={shlex.quote(v)}" for k, v in job["env"].items()]
+    lines += [CMD_MARK, job["command"].rstrip("\n"), ""]
+    p = ctx.script(job["name"])
+    p.write_text("\n".join(lines))
+    os.chmod(p, 0o700)
+    if ctx.system and job.get("as_user"):
+        pw = pwd.getpwnam(job["as_user"])
+        os.chown(p, pw.pw_uid, pw.pw_gid)
+
+
+def when_text(job):
+    parts = []
+    if job["boot"]:
+        parts.append("at boot" + (f" +{fmt_secs(job['delay'])}" if job["delay"] else ""))
+    if job.get("schedule"):
+        parts.append(parse_schedule(job["schedule"]).human)
+    if job.get("restart"):
+        parts.append("kept running")
+    return ", ".join(parts)
+
+
+# ---------------------------------------------------------------- systemd backend
+def sd_unit_text(ctx, job):
+    name = job["name"]
+    sched = parse_schedule(job["schedule"]) if job.get("schedule") else None
+    hdr = "# Managed by autorun; change it with `autorun`, not by editing this file."
+    svc = [hdr, "[Unit]", f"Description=autorun: {name}"]
+    if ctx.system:
+        svc += ["Wants=network-online.target", "After=network-online.target"]
+    svc += ["", "[Service]", "Type=simple", f"ExecStart={ctx.script(name)}"]
+    if ctx.system and job.get("as_user"):
+        svc.append(f"User={job['as_user']}")
+    if job.get("restart"):
+        svc += ["Restart=on-failure", "RestartSec=5"]
+    boot_direct = job["boot"] and not job["delay"]
+    if boot_direct:
+        svc += ["", "[Install]", f"WantedBy={'multi-user.target' if ctx.system else 'default.target'}"]
+
+    tmr = boot = None
+    if sched:
+        tmr = [hdr, "[Unit]", f"Description=autorun timer: {name}", "", "[Timer]", "AccuracySec=1s"]
+        if sched.kind == "interval":
+            tmr += [f"OnActiveSec={sched.systemd}", f"OnUnitActiveSec={sched.systemd}"]
+        else:
+            tmr += [f"OnCalendar={sched.systemd}", "Persistent=true"]
+        tmr += ["", "[Install]", "WantedBy=timers.target"]
+    if job["boot"] and job["delay"]:
+        # Its own timer, enabled but not started: it fires only after the next boot.
+        boot = [hdr, "[Unit]", f"Description=autorun boot delay: {name}", "", "[Timer]", "AccuracySec=1s",
+                f"{'OnBootSec' if ctx.system else 'OnStartupSec'}={job['delay']}s", f"Unit={PREFIX}{name}.service",
+                "", "[Install]", "WantedBy=timers.target"]
+    j = lambda x: ("\n".join(x) + "\n") if x else None
+    return j(svc), j(tmr), j(boot)
+
+
+def sd_apply(ctx, job, start_now=False):
+    unit = PREFIX + job["name"]
+    svc, tmr, boot = sd_unit_text(ctx, job)
+    ctx.units.mkdir(parents=True, exist_ok=True)
+    (ctx.units / f"{unit}.service").write_text(svc)
+    for fname, text in ((f"{unit}.timer", tmr), (f"{unit}-boot.timer", boot)):
+        path = ctx.units / fname
+        if text:
+            path.write_text(text)
+        elif path.exists():
+            sh(ctx.ctl + ["disable", "--now", fname], check=False)
+            path.unlink()
+    sh(ctx.ctl + ["daemon-reload"])
+    if job.get("enabled", True):
+        if job["boot"] and not job["delay"]:
+            sh(ctx.ctl + ["enable", f"{unit}.service"])
+        if boot:
+            sh(ctx.ctl + ["enable", f"{unit}-boot.timer"])
+        if tmr:
+            sh(ctx.ctl + ["enable", "--now", f"{unit}.timer"])
+    if start_now:
+        sh(ctx.ctl + ["start", "--no-block", f"{unit}.service"])
+
+
+def sd_remove(ctx, job):
+    unit = PREFIX + job["name"]
+    for u in (f"{unit}.timer", f"{unit}-boot.timer", f"{unit}.service"):
+        sh(ctx.ctl + ["disable", "--now", u], check=False)
+        (ctx.units / u).unlink(missing_ok=True)
+    sh(ctx.ctl + ["daemon-reload"], check=False)
+    sh(ctx.ctl + ["reset-failed", f"{unit}.service"], check=False)
+
+
+def sd_enable(ctx, job, on):
+    unit = PREFIX + job["name"]
+    if on:
+        sd_apply(ctx, job)
+    else:
+        for t in (f"{unit}.timer", f"{unit}-boot.timer"):
+            if (ctx.units / t).exists():
+                sh(ctx.ctl + ["disable", "--now", t], check=False)
+        sh(ctx.ctl + ["disable", f"{unit}.service"], check=False)
+
+
+def sd_props(ctx, unit, props):
+    r = sh(ctx.ctl + ["show", unit] + [f"-p{p}" for p in props], check=False)
+    return dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+
+
+_timers = None
+
+
+def sd_next_runs(ctx):
+    global _timers
+    if _timers is None:
+        _timers = {}
+        r = sh(ctx.ctl + ["list-timers", "--all", "-o", "json"], check=False)
+        try:
+            for t in json.loads(r.stdout or "[]"):
+                if t.get("next"):
+                    _timers[t["unit"]] = datetime.fromtimestamp(t["next"] / 1e6)
+        except ValueError:
+            pass
+    return _timers
+
+
+def sd_state(ctx, job):
+    unit = PREFIX + job["name"]
+    s = sd_props(ctx, f"{unit}.service", ["ActiveState", "SubState", "Result", "ExecMainStatus", "ExecMainExitTimestamp",
+                                         "UnitFileState", "NRestarts"])
+    has_timer = (ctx.units / f"{unit}.timer").exists()
+    t = sd_props(ctx, f"{unit}.timer", ["ActiveState", "UnitFileState"]) if has_timer else {}
+    nxt = sd_next_runs(ctx).get(f"{unit}.timer") if has_timer else None
+    bt = sd_props(ctx, f"{unit}-boot.timer", ["UnitFileState"]) if (ctx.units / f"{unit}-boot.timer").exists() else {}
+    enabled = "enabled" in (t.get("UnitFileState"), s.get("UnitFileState"), bt.get("UnitFileState"))
+    act = s.get("ActiveState", "")
+    if act in ("active", "activating", "reloading"):
+        status = color("running", "green")
+    elif act == "failed" or (s.get("Result") not in (None, "", "success")):
+        status = color(f"failed (exit {s.get('ExecMainStatus', '?')})", "red")
+    elif s.get("ExecMainExitTimestamp"):
+        status = "ok, finished"
+    else:
+        status = color("waiting", "dim")
+    if not enabled:
+        status = color("paused", "yellow") + (f" · {status}" if act in ("active", "activating") else "")
+    last = s.get("ExecMainExitTimestamp") or ""
+    return {"status": status, "next": nxt.strftime("%a %m-%d %H:%M") if nxt and enabled else "", "last": last, "enabled": enabled}
+
+
+# ---------------------------------------------------------------- cron backend
+def cron_cmd(ctx, job):
+    u = job.get("as_user") if ctx.system else None
+    return ["crontab"] + (["-u", u] if u else [])
+
+
+def cron_read(ctx, job):
+    r = sh(cron_cmd(ctx, job) + ["-l"], check=False)
+    if r.returncode != 0:
+        if "no crontab" in (r.stderr + r.stdout).lower():
+            return []
+        die(f"couldn't read crontab: {r.stderr.strip()}")
+    return r.stdout.splitlines()
+
+
+def cron_write(ctx, job, lines):
+    sh(cron_cmd(ctx, job) + ["-"], input="\n".join(lines) + "\n")
+
+
+def cron_tag(name):
+    return f"# autorun:{name}"
+
+
+def cron_lines(ctx, job):
+    name = job["name"]
+    tail = f"{shlex.quote(str(ctx.script(name)))} >> {shlex.quote(str(ctx.log(name)))} 2>&1 {cron_tag(name)}"
+    out = []
+    if job["boot"]:
+        out.append(f"@reboot {'sleep %d; ' % job['delay'] if job['delay'] else ''}{tail}")
+    if job.get("schedule"):
+        s = parse_schedule(job["schedule"])
+        if not s.cron:
+            die(f"cron can't express '{job['schedule']}'. Use e.g. 'every 15m', 'daily 08:00' or a cron expression.")
+        out.append(f"{s.cron} {tail}")
+    if not job.get("enabled", True):
+        out = [CRON_OFF + x for x in out]
+    return out
+
+
+def cron_strip(lines, name):
+    tag = cron_tag(name)
+    return [x for x in lines if not x.rstrip().endswith(tag)]
+
+
+def cron_apply(ctx, job, start_now=False):
+    ctx.logs.mkdir(parents=True, exist_ok=True)
+    if ctx.system and job.get("as_user"):
+        pw = pwd.getpwnam(job["as_user"])
+        lp = ctx.log(job["name"])
+        lp.touch()
+        os.chown(lp, pw.pw_uid, pw.pw_gid)
+    cron_write(ctx, job, cron_strip(cron_read(ctx, job), job["name"]) + cron_lines(ctx, job))
+    if job.get("restart"):
+        warn("cron can't restart a program that crashes; use systemd for that.")
+    if not (shutil.which("pgrep") and (sh(["pgrep", "-x", "cron"], check=False).returncode == 0 or
+                                       sh(["pgrep", "-x", "crond"], check=False).returncode == 0)):
+        warn("the cron daemon doesn't seem to be running, so nothing will start until it is.")
+    if start_now:
+        cron_run(ctx, job)
+
+
+def cron_remove(ctx, job):
+    cron_write(ctx, job, cron_strip(cron_read(ctx, job), job["name"]))
+
+
+def cron_run(ctx, job):
+    ctx.logs.mkdir(parents=True, exist_ok=True)
+    cmd = [str(ctx.script(job["name"]))]
+    if ctx.system and job.get("as_user"):
+        cmd = ["runuser", "-u", job["as_user"], "--"] + cmd
+    with open(ctx.log(job["name"]), "a") as f:
+        subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def cron_state(ctx, job):
+    script = str(ctx.script(job["name"]))
+    running = shutil.which("pgrep") and sh(["pgrep", "-f", script], check=False).returncode == 0
+    lp = ctx.log(job["name"])
+    last = datetime.fromtimestamp(lp.stat().st_mtime).strftime("%a %Y-%m-%d %H:%M") if lp.exists() and lp.stat().st_size else ""
+    enabled = job.get("enabled", True)
+    status = color("running", "green") if running else ("ok, last output " + last if last else color("waiting", "dim"))
+    if not enabled:
+        status = color("paused", "yellow")
+    return {"status": status, "next": "", "last": last, "enabled": enabled}
+
+
+# ---------------------------------------------------------------- operations
+def backend_of(ctx, job):
+    return job.get("backend") or ctx.default_backend()
+
+
+def apply(ctx, job, start_now=False):
+    (sd_apply if backend_of(ctx, job) == "systemd" else cron_apply)(ctx, job, start_now)
+
+
+def state(ctx, job):
+    return (sd_state if backend_of(ctx, job) == "systemd" else cron_state)(ctx, job)
+
+
+def remove_job(ctx, job):
+    (sd_remove if backend_of(ctx, job) == "systemd" else cron_remove)(ctx, job)
+    ctx.script(job["name"]).unlink(missing_ok=True)
+    ctx.meta(job["name"]).unlink(missing_ok=True)
+
+
+def ensure_linger(ctx, job):
+    """User services only run while you're logged in, unless 'linger' is on."""
+    if ctx.system or backend_of(ctx, job) != "systemd" or not shutil.which("loginctl"):
+        return
+    user = pwd.getpwuid(os.getuid()).pw_name
+    r = sh(["loginctl", "show-user", user, "-pLinger", "--value"], check=False)
+    if r.stdout.strip() == "yes":
+        return
+    if sh(["loginctl", "enable-linger", user], check=False).returncode == 0:
+        print("Turned on 'linger' so your jobs also run when you're not logged in.")
+    else:
+        warn(f"your jobs will only run while you're logged in. To run them at boot without logging in, run once:\n"
+             f"      sudo loginctl enable-linger {user}")
+
+
+def build_job(ctx, name, command, boot, delay, schedule, restart, workdir, env, as_user):
+    if not NAME_RE.match(name or ""):
+        raise ValueError("name must be letters, digits, '.', '_' or '-' (max 64), starting with a letter or digit")
+    if not command or not command.strip():
+        raise ValueError("no command given")
+    if not boot and not schedule and not restart:
+        raise ValueError("say when to run it: --boot, --at/--every SCHEDULE, or both")
+    if restart and not boot:
+        boot = True  # a kept-running program has to start somewhere
+    if as_user:
+        if not ctx.system:
+            raise ValueError("--as only works for system jobs (sudo autorun --system ...)")
+        try:
+            pwd.getpwnam(as_user)
+        except KeyError:
+            raise ValueError(f"no such user: {as_user}")
+    if delay and not boot:
+        raise ValueError("--delay only applies together with --boot")
+    sched = parse_schedule(schedule) if schedule else None
+    home = pwd.getpwnam(as_user).pw_dir if as_user else str(Path.home())
+    wd = os.path.abspath(os.path.expanduser(workdir)) if workdir else home
+    if not os.path.isdir(wd):
+        raise ValueError(f"working directory doesn't exist: {wd}")
+    envd = {}
+    for e in env or []:
+        k, sep, v = e.partition("=")
+        if not sep or not ENV_RE.match(k):
+            raise ValueError(f"bad --env '{e}', expected KEY=VALUE")
+        envd[k] = v
+    job = {"name": name, "command": command, "boot": bool(boot), "delay": int(delay or 0),
+           "schedule": schedule or None, "restart": bool(restart), "workdir": wd, "env": envd,
+           "as_user": as_user, "enabled": True, "created": datetime.now().isoformat(timespec="seconds")}
+    job["backend"] = ctx.default_backend()
+    if sched and job["backend"] == "systemd" and sched.kind == "calendar":
+        job["next"] = check_calendar(sched.systemd)
+    if sched and job["backend"] == "cron" and not sched.cron:
+        raise ValueError(f"cron can't express '{schedule}'. Use e.g. 'every 15m', 'daily 08:00' or a cron expression.")
+    if sched and sched.kind == "interval" and job["backend"] == "cron" and sched.seconds % 60:
+        raise ValueError("cron works in whole minutes")
+    return job
+
+
+def create(ctx, job, force=False, now=False, dry=False):
+    old = load(ctx, job["name"], must=False)
+    if old and not force:
+        die(f"a job named '{job['name']}' already exists. Use --force to replace it, or pick another name.")
+    if dry:
+        show_plan(ctx, job)
+        return
+    if old:
+        remove_job(ctx, old)
+    ctx.data.mkdir(parents=True, exist_ok=True)
+    os.chmod(ctx.data, 0o755 if ctx.system else 0o700)
+    nxt = job.pop("next", None)
+    write_script(ctx, job)
+    save(ctx, job)
+    apply(ctx, job, start_now=now)
+    ensure_linger(ctx, job)
+    print(color("✓", "green") + f" {bold(job['name'])} will run {when_text(job)}" +
+          (f" (via {job['backend']}{', system-wide' if ctx.system else ''})."))
+    if nxt:
+        print(f"  next run: {nxt}")
+    if now:
+        print("  started it now as well.")
+    elif job["boot"] and not job.get("schedule"):
+        print(f"  it starts at the next boot. To start it now too:  autorun run {job['name']}")
+    print(f"  logs: autorun logs {job['name']}   ·   list: autorun list   ·   remove: autorun remove {job['name']}")
+
+
+def show_plan(ctx, job):
+    print(bold(f"Dry run, nothing written. Backend: {job['backend']}\n"))
+    print(bold(f"{ctx.script(job['name'])}:"))
+    write_preview = ["#!/bin/bash -l", f"cd -- {shlex.quote(job['workdir'])} || exit 1"]
+    write_preview += [f"export {k}={shlex.quote(v)}" for k, v in job["env"].items()]
+    print("\n".join(write_preview + [CMD_MARK, job["command"]]) + "\n")
+    if job["backend"] == "systemd":
+        unit = PREFIX + job["name"]
+        for suffix, text in zip((".service", ".timer", "-boot.timer"), sd_unit_text(ctx, job)):
+            if text:
+                print(bold(f"{ctx.units / (unit + suffix)}:") + "\n" + text)
+    else:
+        print(bold("crontab lines:"))
+        print("\n".join(cron_lines(ctx, job)))
+    if job.get("next"):
+        print(f"next run: {job['next']}")
+
+
+# ---------------------------------------------------------------- commands
+def cmd_add(ctx, a):
+    command = a.cmd
+    rest = a.command or []
+    if rest:
+        if command:
+            die("give the command either with --cmd or after --, not both")
+        command = shlex.join(rest)
+    try:
+        job = build_job(ctx, a.name, command, a.boot, a.delay, a.schedule, a.restart, a.dir, a.env, a.as_user)
+    except ValueError as e:
+        die(str(e))
+    create(ctx, job, force=a.force, now=a.now, dry=a.dry_run)
+
+
+def trunc(s, n):
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def visible_len(s):
+    return len(re.sub(r"\033\[[0-9;]*m", "", s))
+
+
+def cmd_list(ctx, a):
+    jobs = all_jobs(ctx)
+    if not jobs:
+        print("No jobs yet. Create one with:  autorun   (guided)   or   autorun add NAME --boot -- COMMAND")
+        if not ctx.system and os.geteuid() != 0:
+            print("System-wide jobs are listed with:  sudo autorun list")
+        return
+    rows = [("NAME", "WHEN", "STATUS", "NEXT RUN", "COMMAND")]
+    for j in jobs:
+        st = state(ctx, j)
+        rows.append((j["name"], when_text(j), st["status"], st["next"] or "-", trunc(j["command"], 40)))
+    widths = [max(visible_len(r[i]) for r in rows) for i in range(4)]
+    for i, r in enumerate(rows):
+        line = "  ".join(c + " " * (widths[k] - visible_len(c)) for k, c in enumerate(r[:4])) + "  " + r[4]
+        print(bold(line) if i == 0 else line)
+
+
+def cmd_status(ctx, a):
+    j = load(ctx, a.name)
+    st = state(ctx, j)
+    print(f"{bold(j['name'])}  ({j['backend']}{', system-wide' if ctx.system else ''})")
+    print(f"  when:     {when_text(j)}")
+    print(f"  status:   {st['status']}")
+    if st["next"]:
+        print(f"  next run: {st['next']}")
+    if st["last"]:
+        print(f"  last run: {st['last']}")
+    print(f"  folder:   {j['workdir']}")
+    if j.get("as_user"):
+        print(f"  runs as:  {j['as_user']}")
+    if j["env"]:
+        print(f"  env:      {', '.join(j['env'])}")
+    print(f"  script:   {ctx.script(j['name'])}")
+    print("  command:")
+    for line in j["command"].splitlines():
+        print("    " + line)
+    if j["backend"] == "systemd":
+        print(color(f"  (details: {shlex.join(ctx.ctl + ['status', PREFIX + j['name']])})", "dim"))
+
+
+def cmd_logs(ctx, a):
+    j = load(ctx, a.name)
+    if j["backend"] == "systemd":
+        cmd = ctx.jctl + ["-u", f"{PREFIX}{j['name']}.service", "-n", str(a.lines), "--no-pager"] + (["-f"] if a.follow else [])
+        if not ctx.system:
+            cmd = ["journalctl", "--user-unit", f"{PREFIX}{j['name']}.service", "-n", str(a.lines), "--no-pager"] + (["-f"] if a.follow else [])
+    else:
+        lp = ctx.log(j["name"])
+        if not lp.exists():
+            print("No output yet.")
+            return
+        cmd = ["tail", "-n", str(a.lines)] + (["-f"] if a.follow else []) + [str(lp)]
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        die(f"{cmd[0]} not found")
+
+
+def cmd_run(ctx, a):
+    j = load(ctx, a.name)
+    if j["backend"] == "systemd":
+        sh(ctx.ctl + ["start", "--no-block", f"{PREFIX}{j['name']}.service"])
+    else:
+        cron_run(ctx, j)
+    print(f"Started {j['name']}. Follow its output with:  autorun logs {j['name']} -f")
+
+
+def cmd_stop(ctx, a):
+    j = load(ctx, a.name)
+    if j["backend"] == "systemd":
+        sh(ctx.ctl + ["stop", f"{PREFIX}{j['name']}.service"])
+    else:
+        sh(["pkill", "-f", str(ctx.script(j["name"]))], check=False)
+    print(f"Stopped {j['name']} (it will still start again at its next scheduled time; use 'autorun pause' to prevent that).")
+
+
+def cmd_enable(ctx, a, on):
+    j = load(ctx, a.name)
+    j["enabled"] = on
+    save(ctx, j)
+    if j["backend"] == "systemd":
+        sd_enable(ctx, j, on)
+    else:
+        cron_apply(ctx, j)
+    print(f"{j['name']} {'resumed: it will run ' + when_text(j) if on else 'paused: it will not start automatically until you run: autorun resume ' + j['name']}.")
+
+
+def cmd_edit(ctx, a):
+    j = load(ctx, a.name)
+    p = ctx.script(j["name"])
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or next((e for e in ("nano", "vim", "vi") if shutil.which(e)), None)
+    if not editor:
+        die(f"no editor found; set $EDITOR or edit {p} directly")
+    subprocess.call(shlex.split(editor) + [str(p)])
+    text = p.read_text()
+    if CMD_MARK in text:
+        j["command"] = text.split(CMD_MARK, 1)[1].strip("\n")
+        save(ctx, j)
+    print(f"Saved. The change applies from the next run. Run it now with: autorun run {j['name']}")
+
+
+def cmd_remove(ctx, a):
+    j = load(ctx, a.name)
+    if not a.yes and sys.stdin.isatty():
+        if input(f"Remove '{j['name']}' ({when_text(j)})? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Kept.")
+            return
+    remove_job(ctx, j)
+    print(f"Removed {j['name']}." + (f" Its old output is still in {ctx.log(j['name'])}." if ctx.log(j["name"]).exists() else ""))
+
+
+# ---------------------------------------------------------------- guided setup
+def ask(prompt, default=None, check=None):
+    while True:
+        s = input(f"{prompt}{f' [{default}]' if default not in (None, '') else ''}: ").strip()
+        s = s or (default or "")
+        try:
+            return check(s) if check else s
+        except ValueError as e:
+            print(color(f"  {e}", "red"))
+
+
+def yes(prompt, default=False):
+    s = input(f"{prompt} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+    return default if not s else s in ("y", "yes")
+
+
+def wizard(ctx):
+    print(bold("autorun: start a program automatically") +
+          color(f"  ({ctx.default_backend()}, {'system-wide' if ctx.system else 'for user ' + pwd.getpwuid(os.getuid()).pw_name})", "dim"))
+    print(color("Ctrl+C to cancel at any time.\n", "dim"))
+
+    def check_name(s):
+        if not NAME_RE.match(s):
+            raise ValueError("use letters, digits, '.', '_' or '-'")
+        return s
+
+    def check_cmd(s):
+        if not s:
+            raise ValueError("enter a command")
+        return s
+
+    name = ask("Name for this job (e.g. backup, jupyter, sync-photos)", check=check_name)
+    old = load(ctx, name, must=False)
+    if old and not yes(f"'{name}' already exists ({when_text(old)}). Replace it?"):
+        return
+    print(color("The command runs in bash, so pipes, && and ~ work. Use full paths for scripts.", "dim"))
+    command = ask("Command to run", check=check_cmd)
+    print("\nWhen should it run?\n  1) at boot\n  2) on a schedule\n  3) at boot and on a schedule\n  4) keep it running all the time (start at boot, restart if it crashes)")
+    choice = ask("Choose 1-4", "1", lambda s: s if s in ("1", "2", "3", "4") else (_ for _ in ()).throw(ValueError("type 1, 2, 3 or 4")))
+    boot, restart, schedule, delay = choice in ("1", "3", "4"), choice == "4", None, 0
+    if choice in ("2", "3"):
+        print(color("Examples: every 15m · every 2h · daily 08:00 · weekdays 9am · mon,fri 18:30 · "
+                    "hourly · */10 * * * * (cron)", "dim"))
+        backend = ctx.default_backend()
+
+        def check_sched(s):
+            sc = parse_schedule(s)
+            if backend == "systemd" and sc.kind == "calendar":
+                nxt = check_calendar(sc.systemd)
+                print(color(f"  → {sc.human}; next run {nxt}", "green"))
+            elif backend == "cron" and not sc.cron:
+                raise ValueError("cron can't express that; try another form")
+            else:
+                print(color(f"  → {sc.human}", "green"))
+            return s
+
+        schedule = ask("Schedule", check=check_sched)
+    if boot:
+        delay = ask("Wait how many seconds after boot? (e.g. for the network to come up)", "0",
+                    lambda s: int(s) if s.isdigit() else (_ for _ in ()).throw(ValueError("whole seconds, e.g. 30")))
+    as_user = None
+    if ctx.system:
+        def check_user(s):
+            if s and s != "root":
+                pwd.getpwnam(s)
+            return None if s in ("", "root") else s
+        try:
+            as_user = ask("Run as which user?", os.environ.get("SUDO_USER") or "root", check_user)
+        except KeyError:
+            die("no such user")
+    home = pwd.getpwnam(as_user).pw_dir if as_user else str(Path.home())
+    workdir = ask("Working folder", home, lambda s: s if os.path.isdir(os.path.expanduser(s)) else (_ for _ in ()).throw(ValueError("folder doesn't exist")))
+    now = yes("Start it right now as well?", False)
+    try:
+        job = build_job(ctx, name, command, boot, delay, schedule, restart, workdir, [], as_user)
+    except ValueError as e:
+        die(str(e))
+    print(f"\n{bold(name)}: run `{trunc(command, 60)}` {when_text(job)}, in {job['workdir']}")
+    if not yes("Create it?", True):
+        print("Nothing changed.")
+        return
+    create(ctx, job, force=bool(old), now=now)
+
+
+# ---------------------------------------------------------------- CLI
+EXAMPLES = """\
+examples:
+  autorun                                         guided setup
+  autorun add jupyter --boot --restart -- jupyter lab --no-browser
+  autorun add backup --at "daily 02:30" --cmd 'rsync -a ~/papers /mnt/backup/'
+  autorun add sync --every 15m --dir ~/repo -- git pull --ff-only
+  autorun add report --at "weekdays 9am" -- python3 ~/bin/report.py
+  autorun add vpn --boot --delay 30 -- /opt/vpn/connect.sh
+  autorun list | status NAME | logs NAME -f | run NAME | stop NAME
+  autorun pause NAME | resume NAME | edit NAME | remove NAME
+
+schedules: every 30s/15m/2h/1d · hourly · daily · weekly · monthly · daily 08:00 ·
+           weekdays 9am · weekends 10:30 · mon,wed,fri 18:00 · cron '*/5 * * * *' ·
+           any systemd OnCalendar expression, e.g. 'Sat *-*-1..7 10:00'
+
+Without sudo, jobs run as you (systemd --user). With sudo, they are system-wide (--system).
+"""
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    g = common.add_mutually_exclusive_group()
+    g.add_argument("--user", dest="scope", action="store_const", const="user", default=argparse.SUPPRESS,
+                   help="your own jobs (default when not root)")
+    g.add_argument("--system", dest="scope", action="store_const", const="system", default=argparse.SUPPRESS,
+                   help="system-wide jobs (default when root; needs sudo)")
+    common.add_argument("--backend", choices=["auto", "systemd", "cron"], default=argparse.SUPPRESS,
+                        help="force systemd or cron (default: auto)")
+
+    p = argparse.ArgumentParser(prog="autorun", parents=[common], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                description="Start programs automatically at boot or on a schedule.", epilog=EXAMPLES)
+    p.add_argument("--version", action="version", version=f"autorun {VERSION}")
+    sub = p.add_subparsers(dest="action", metavar="COMMAND")
+
+    ad = sub.add_parser("add", parents=[common], help="create a job", usage="autorun add NAME [options] -- COMMAND...  |  --cmd 'COMMAND'", formatter_class=argparse.RawDescriptionHelpFormatter,
+                        epilog=EXAMPLES)
+    ad.add_argument("name")
+    ad.add_argument("--boot", action="store_true", help="start at boot")
+    ad.add_argument("--delay", type=int, default=0, metavar="SECONDS", help="with --boot: wait this long after boot")
+    ad.add_argument("--at", "--every", "--schedule", dest="schedule", metavar="SCHEDULE",
+                    help="run on a schedule, e.g. 'daily 08:00', 'every 15m', '*/5 * * * *'")
+    ad.add_argument("--restart", action="store_true", help="keep it running: start at boot, restart if it exits with an error")
+    ad.add_argument("--cmd", help="the command as one shell string (pipes, &&, ~ allowed)")
+    ad.add_argument("--dir", help="working directory (default: home)")
+    ad.add_argument("--env", action="append", metavar="KEY=VALUE", help="environment variable (repeatable)")
+    ad.add_argument("--as", dest="as_user", metavar="USER", help="system jobs only: run as this user")
+    ad.add_argument("--now", action="store_true", help="also start it right away")
+    ad.add_argument("--force", action="store_true", help="replace an existing job with the same name")
+    ad.add_argument("--dry-run", action="store_true", help="show what would be created, change nothing")
+
+    sub.add_parser("list", aliases=["ls"], parents=[common], help="show all jobs")
+    for nm, hl in (("status", "details of one job"), ("run", "start a job now"), ("stop", "stop a running job"),
+                   ("pause", "stop starting it automatically"), ("resume", "start it automatically again"),
+                   ("edit", "edit the job's command in your editor"), ("remove", "delete a job")):
+        sp = sub.add_parser(nm, parents=[common], help=hl, aliases={"remove": ["rm"], "pause": ["disable"], "resume": ["enable"]}.get(nm, []))
+        sp.add_argument("name")
+        if nm == "remove":
+            sp.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    lg = sub.add_parser("logs", parents=[common], help="show a job's output")
+    lg.add_argument("name")
+    lg.add_argument("-f", "--follow", action="store_true", help="keep showing new output")
+    lg.add_argument("-n", "--lines", type=int, default=50, help="how many lines (default 50)")
+    sub.add_parser("new", parents=[common], help="guided setup (same as running autorun with no arguments)")
+
+    argv, tail = sys.argv[1:], None
+    if "--" in argv:
+        i = argv.index("--")
+        argv, tail = argv[:i], argv[i + 1:]
+    a = p.parse_args(argv)
+    a.command = tail
+    scope = getattr(a, "scope", None) or ("system" if os.geteuid() == 0 else "user")
+    if scope == "system" and os.geteuid() != 0:
+        die("system-wide jobs need root: run it with sudo")
+    ctx = Ctx(scope == "system", getattr(a, "backend", None))
+
+    act = a.action
+    try:
+        if act in (None, "new"):
+            if not sys.stdin.isatty() and act is None:
+                p.print_help()
+                return
+            wizard(ctx)
+        elif act == "add":
+            cmd_add(ctx, a)
+        elif act in ("list", "ls"):
+            cmd_list(ctx, a)
+        elif act == "status":
+            cmd_status(ctx, a)
+        elif act == "logs":
+            cmd_logs(ctx, a)
+        elif act == "run":
+            cmd_run(ctx, a)
+        elif act == "stop":
+            cmd_stop(ctx, a)
+        elif act in ("pause", "disable"):
+            cmd_enable(ctx, a, False)
+        elif act in ("resume", "enable"):
+            cmd_enable(ctx, a, True)
+        elif act == "edit":
+            cmd_edit(ctx, a)
+        elif act in ("remove", "rm"):
+            cmd_remove(ctx, a)
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled. Nothing changed.")
+        sys.exit(130)
+    except PermissionError as e:
+        die(f"permission denied: {e.filename}. System-wide jobs need sudo.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Stand-in for nvidia-smi in tests. GPU 1 is used by this script's parent shell ($PPID).
+case "$*" in
+  *query-gpu*) printf '%s\n' \
+    "0, GPU-aaa, NVIDIA A100-SXM4-80GB, 0, 3, 81920, 31, 61.2, 400.00" \
+    "1, GPU-bbb, NVIDIA A100-SXM4-80GB, 97, 40210, 81920, 66, 351.8, 400.00" \
+    "2, GPU-ccc, NVIDIA A100-SXM4-80GB, 0, 0, 81920, 30, 58.0, 400.00" \
+    "3, GPU-ddd, NVIDIA A100-SXM4-80GB, 45, 1200, 81920, 50, 150.0, 400.00" ;;
+  *query-compute-apps*) echo "GPU-bbb, ${FAKE_GPU_PID:-1}, 40000" ;;
+  *) echo "fake nvidia-smi" ;;
+esac

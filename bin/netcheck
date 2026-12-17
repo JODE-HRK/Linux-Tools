@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""netcheck: diagnose network problems step by step: interface, gateway, DNS, internet, and the sites developers need."""
+import argparse
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+SITES = [  # (label, host, group)
+    ("GitHub", "github.com", "dev"), ("GitHub API", "api.github.com", "dev"),
+    ("GitHub raw files", "raw.githubusercontent.com", "dev"), ("PyPI (pip)", "pypi.org", "dev"),
+    ("PyPI files", "files.pythonhosted.org", "dev"), ("npm", "registry.npmjs.org", "dev"),
+    ("Docker Hub", "registry-1.docker.io", "dev"), ("Hugging Face", "huggingface.co", "dev"),
+    ("Conda", "conda.anaconda.org", "dev"), ("Google", "www.google.com", "web"),
+    ("Cloudflare", "www.cloudflare.com", "web"), ("Baidu", "www.baidu.com", "web"),
+    ("Tsinghua mirror", "mirrors.tuna.tsinghua.edu.cn", "mirror"), ("Aliyun mirror", "mirrors.aliyun.com", "mirror"),
+    ("hf-mirror", "hf-mirror.com", "mirror"),
+]
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+OK, BAD, WARN = c("✓", "32"), c("✗", "31"), c("!", "33")
+
+
+def sh(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def ping(host):
+    out = sh(["ping", "-c", "2", "-W", "1", "-i", "0.3", host], timeout=6)
+    m = re.search(r"= [\d.]+/([\d.]+)/", out)
+    return float(m.group(1)) if m else None
+
+
+def dns(host):
+    t = time.time()
+    try:
+        ips = sorted({ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)})
+        return ips, (time.time() - t) * 1000, None
+    except socket.gaierror as e:
+        return [], (time.time() - t) * 1000, str(e.strerror or e)
+
+
+def https(host, timeout):
+    """DNS + TCP + TLS + HTTP HEAD; returns dict with timings and any error, honouring proxy env vars."""
+    res = {"host": host}
+    ips, dms, err = dns(host)
+    res["dns_ms"] = round(dms)
+    if err and not proxy():
+        res["error"] = f"DNS: {err}"
+        return res
+    t = time.time()
+    try:
+        req = urllib.request.Request(f"https://{host}/", method="HEAD", headers={"User-Agent": "netcheck"})
+        ctx = ssl.create_default_context()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                res["status"] = r.status
+        except urllib.error.HTTPError as e:  # any HTTP answer means the site is reachable
+            res["status"] = e.code
+        res["ms"] = round((time.time() - t) * 1000)
+    except Exception as e:
+        reason = getattr(e, "reason", e)
+        msg = str(reason)
+        if isinstance(reason, socket.timeout) or "timed out" in msg:
+            msg = "timed out"
+        elif "CERTIFICATE_VERIFY_FAILED" in msg:
+            msg = "TLS certificate problem (wrong clock, or traffic intercepted)"
+        elif "reset" in msg.lower():
+            msg = "connection reset (often a firewall)"
+        elif "refused" in msg.lower():
+            msg = "connection refused"
+        res["error"] = msg[:80]
+        res["ms"] = round((time.time() - t) * 1000)
+    return res
+
+
+def proxy():
+    return {k: v for k, v in os.environ.items() if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy") and v}
+
+
+def clock_skew():
+    """Compare local clock with an HTTP Date header (TLS breaks when the clock is far off)."""
+    from email.utils import parsedate_to_datetime
+    for url in ("https://www.baidu.com", "https://www.cloudflare.com", "https://github.com"):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=4) as r:
+                d = r.headers.get("Date")
+                if d:
+                    return time.time() - parsedate_to_datetime(d).timestamp()
+        except Exception:
+            continue
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="netcheck", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Diagnose network problems step by step.",
+                                 epilog="""examples:
+  netcheck                      full check with hints
+  netcheck --host example.com   also check your own sites (repeatable)
+  netcheck --quick              skip the site list
+  netcheck --json               machine-readable""")
+    ap.add_argument("--host", action="append", default=[], help="extra host to check")
+    ap.add_argument("--quick", action="store_true", help="only local network, DNS and basic internet")
+    ap.add_argument("--timeout", type=float, default=6, help="seconds per site (default 6)")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    a = ap.parse_args()
+    out = {"hints": []}
+    hints = out["hints"]
+    say = (lambda *x: None) if a.json else print
+
+    # 1. interfaces
+    say(c("Local network", "1;36"))
+    addrs = [m.groups() for m in re.finditer(r"\d+:\s+(\S+)\s+inet\s+(\S+)", sh(["ip", "-o", "-4", "addr", "show"])) if m.group(1) != "lo"]
+    out["interfaces"] = [{"iface": i, "address": ad} for i, ad in addrs]
+    if addrs:
+        for i, ad in addrs:
+            say(f"  {OK} {i}: {ad}")
+    else:
+        say(f"  {BAD} no network interface has an IPv4 address")
+        hints.append("No IP address: check the cable/Wi-Fi, or run `nmcli device` / `ip link`.")
+    gw = re.search(r"default via (\S+)", sh(["ip", "route", "show", "default"]))
+    out["gateway"] = gw.group(1) if gw else None
+    if gw:
+        rtt = ping(gw.group(1))
+        out["gateway_ping_ms"] = rtt
+        say(f"  {OK if rtt is not None else WARN} gateway {gw.group(1)}" + (f"  {rtt:.1f} ms" if rtt is not None else "  (doesn't answer ping; often normal on cloud servers)"))
+    else:
+        say(f"  {BAD} no default route (gateway)")
+        hints.append("No default gateway: the machine doesn't know how to reach the internet. Check DHCP / `ip route`.")
+
+    # 2. DNS
+    say(c("\nDNS", "1;36"))
+    servers = re.findall(r"^nameserver\s+(\S+)", open("/etc/resolv.conf").read() if os.path.exists("/etc/resolv.conf") else "", re.M)
+    out["dns_servers"] = servers
+    say(f"  servers: {', '.join(servers) or 'none in /etc/resolv.conf'}")
+    ips, ms, err = dns("www.baidu.com")
+    ips2, ms2, err2 = dns("www.cloudflare.com")
+    dns_ok = not err or not err2
+    out["dns_ok"] = dns_ok
+    if dns_ok:
+        say(f"  {OK} names resolve ({min(ms, ms2):.0f} ms)")
+    else:
+        say(f"  {BAD} cannot resolve names ({err})")
+        hints.append("DNS is broken: try `echo 'nameserver 223.5.5.5' | sudo tee /etc/resolv.conf` (or 1.1.1.1 / 8.8.8.8) to test.")
+
+    # 3. internet
+    say(c("\nInternet", "1;36"))
+    raw = ping("223.5.5.5") or ping("1.1.1.1") or ping("8.8.8.8")
+    out["internet_ping_ms"] = raw
+    say(f"  {OK if raw else WARN} ping to public DNS server" + (f"  {raw:.0f} ms" if raw else ": no reply (ICMP may be blocked; checking HTTPS instead)"))
+    p = proxy()
+    out["proxy"] = p
+    if p:
+        say(f"  {WARN} proxy set: " + ", ".join(f"{k}={v}" for k, v in p.items()))
+    skew = clock_skew()
+    out["clock_skew_s"] = round(skew, 1) if skew is not None else None
+    if skew is not None:
+        if abs(skew) > 120:
+            say(f"  {BAD} system clock is off by {skew / 60:+.0f} minutes")
+            hints.append("The clock is wrong, which breaks HTTPS. Fix it: `sudo timedatectl set-ntp true` (or `sudo chronyc makestep`).")
+        else:
+            say(f"  {OK} clock is correct ({skew:+.1f}s)")
+
+    if a.quick:
+        if a.json:
+            print(json.dumps(out, indent=2))
+        return
+
+    # 4. sites
+    say(c("\nSites", "1;36"))
+    sites = SITES + [(h, h, "custom") for h in a.host]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(lambda s: https(s[1], a.timeout), sites))
+    out["sites"] = []
+    for (label, host, group), r in zip(sites, results):
+        ok = "error" not in r
+        r.update(label=label, group=group, ok=ok)
+        out["sites"].append(r)
+        speed = r.get("ms", 0)
+        col = "32" if speed < 300 else "33" if speed < 1500 else "31"
+        if ok:
+            say(f"  {OK} {label:<18} {c(f'{speed:>5} ms', col)}  {c(host, '2')}")
+        else:
+            say(f"  {BAD} {label:<18} {r['error']:<30}  {c(host, '2')}")
+
+    by = {r["host"]: r["ok"] for r in out["sites"]}
+    dev_bad = [r["label"] for r in out["sites"] if r["group"] == "dev" and not r["ok"]]
+    if by.get("www.baidu.com") and not by.get("www.google.com") and not by.get("github.com"):
+        hints.append("Looks like a network that blocks foreign sites. Use a proxy (export https_proxy=http://HOST:PORT) "
+                     "or Chinese mirrors for packages: `mirror use tuna` (pip/conda/npm/Hugging Face).")
+    elif dev_bad and all(r["ok"] for r in out["sites"] if r["group"] == "mirror"):
+        hints.append(f"Not reachable: {', '.join(dev_bad)}. Mirrors work, so `mirror use tuna` can help for packages.")
+    if not any(r["ok"] for r in out["sites"]) and dns_ok:
+        hints.append("DNS works but no site answers over HTTPS: likely a firewall, a captive portal (log in via a browser), or a broken proxy.")
+    slow = [r["label"] for r in out["sites"] if r["ok"] and r.get("ms", 0) > 1500]
+    if slow:
+        hints.append(f"Slow: {', '.join(slow)}.")
+
+    if a.json:
+        print(json.dumps(out, indent=2))
+        return
+    if hints:
+        print(c("\nWhat to try", "1;33"))
+        for h in hints:
+            print(f"  • {h}")
+    else:
+        print(c("\nEverything looks fine.", "1;32"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

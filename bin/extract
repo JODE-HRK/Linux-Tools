@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""extract: unpack any archive safely into its own folder. Also lists and creates archives."""
+import argparse
+import bz2
+import gzip
+import lzma
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+TAR_EXT = (".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.lz4", ".tar.lzma", ".tar")
+ZIP_EXT = (".zip", ".jar", ".whl", ".apk", ".epub", ".docx", ".xlsx", ".pptx", ".odt", ".nupkg", ".xpi")
+SINGLE = {".gz": gzip.open, ".bz2": bz2.open, ".xz": lzma.open, ".lzma": lzma.open}
+OTHER_EXT = (".7z", ".rar", ".zst", ".lz4", ".deb", ".rpm", ".iso", ".cab", ".dmg")
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def kind(path):
+    n = path.lower()
+    for e in TAR_EXT:
+        if n.endswith(e):
+            return "tar", e
+    for e in ZIP_EXT:
+        if n.endswith(e):
+            return "zip", e
+    for e in OTHER_EXT:
+        if n.endswith(e):
+            return e[1:], e
+    for e in SINGLE:
+        if n.endswith(e):
+            return "single", e
+    # Unknown extension: sniff the content.
+    if zipfile.is_zipfile(path):
+        return "zip", ""
+    try:
+        if tarfile.is_tarfile(path):
+            return "tar", ""
+    except OSError:
+        pass
+    return None, ""
+
+
+def need(*tools):
+    for t in tools:
+        if shutil.which(t):
+            return t
+    sys.exit(f"extract: needs one of: {', '.join(tools)} (install it with your package manager)")
+
+
+def safe_name(dest, name):
+    target = os.path.realpath(os.path.join(dest, name))
+    return target == os.path.realpath(dest) or target.startswith(os.path.realpath(dest) + os.sep)
+
+
+def extract_tar(path, dest, ext):
+    compressed = {".tar.zst": "zstd", ".tzst": "zstd", ".tar.lz4": "lz4"}.get(ext)
+    if compressed:
+        tool = need(compressed)
+        # Decompress to a stream, then let Python's tarfile do the safe extraction.
+        p = subprocess.Popen([tool, "-dc", path], stdout=subprocess.PIPE)
+        tf = tarfile.open(fileobj=p.stdout, mode="r|")
+        stream = True
+    else:
+        tf, stream, p = tarfile.open(path), False, None
+    with tf:
+        if hasattr(tarfile, "data_filter"):
+            def skip_unsafe(member, path):  # Python's 'data' filter, but skip bad entries instead of aborting
+                try:
+                    return tarfile.data_filter(member, path)
+                except tarfile.FilterError as e:
+                    print(c(f"skipped unsafe entry: {member.name} ({e.__class__.__name__})", "33"))
+                    return None
+            tf.extractall(dest, filter=skip_unsafe)
+        else:
+            members = []
+            for m in tf if stream else tf.getmembers():
+                if not safe_name(dest, m.name) or m.isdev() or (m.issym() or m.islnk()) and not safe_name(dest, os.path.join(os.path.dirname(m.name), m.linkname)):
+                    print(c(f"skipped unsafe entry: {m.name}", "33"))
+                    continue
+                if stream:
+                    tf.extract(m, dest)
+                else:
+                    members.append(m)
+            if not stream:
+                tf.extractall(dest, members=members)
+    if p:
+        p.wait()
+
+
+def extract_zip(path, dest):
+    with zipfile.ZipFile(path) as z:
+        for info in z.infolist():
+            name = info.filename
+            # Old Windows zips store names in cp437/GBK; fix common mojibake for Chinese names.
+            if not info.flag_bits & 0x800:
+                raw = name.encode("cp437", errors="ignore")
+                for enc in ("utf-8", "gbk", "shift_jis"):
+                    try:
+                        name = raw.decode(enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+            if not safe_name(dest, name) or name.startswith("/"):
+                print(c(f"skipped unsafe entry: {name}", "33"))
+                continue
+            target = os.path.join(dest, name)
+            if name.endswith("/"):
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            mode = (info.external_attr >> 16) & 0o777
+            if mode:
+                os.chmod(target, mode)
+
+
+def extract_other(path, dest, k):
+    if k in ("7z", "iso", "cab", "dmg"):
+        tool = need("7z", "7zz", "7za")
+        cmd = [tool, "x", "-y", f"-o{dest}", path]
+    elif k == "rar":
+        tool = need("unrar", "7z", "7zz", "unar")
+        cmd = {"unrar": ["unrar", "x", "-o+", path, dest + "/"], "unar": ["unar", "-q", "-o", dest, path]}.get(tool, [tool, "x", "-y", f"-o{dest}", path])
+    elif k in ("zst", "lz4"):
+        tool = need("zstd" if k == "zst" else "lz4")
+        out = os.path.join(dest, Path(path).name[: -len(k) - 1])
+        cmd = [tool, "-d", "-q", path, "-o", out]
+    elif k == "deb":
+        tool = need("dpkg-deb", "ar")
+        cmd = ["dpkg-deb", "-x", path, dest] if tool == "dpkg-deb" else ["sh", "-c", f'cd "{dest}" && ar x "{os.path.abspath(path)}"']
+    elif k == "rpm":
+        need("rpm2cpio")
+        need("cpio")
+        cmd = ["sh", "-c", 'rpm2cpio "$1" | (cd "$2" && cpio -idm --quiet --no-absolute-filenames)', "sh", os.path.abspath(path), dest]
+    else:
+        sys.exit(f"extract: don't know how to unpack .{k}")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"extract: {cmd[0]} failed:\n{(r.stderr or r.stdout).strip()[-800:]}")
+
+
+def unpack(path, out_dir, here, force):
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        sys.exit(f"extract: no such file: {path}")
+    k, ext = kind(path)
+    if not k:
+        sys.exit(f"extract: {os.path.basename(path)} doesn't look like an archive I know")
+    base = os.path.basename(path)
+    stem = base[: -len(ext)] if ext and base.lower().endswith(ext) else os.path.splitext(base)[0]
+    parent = os.path.abspath(out_dir or os.path.dirname(path))
+    os.makedirs(parent, exist_ok=True)
+
+    if k == "single":
+        target = os.path.join(parent, stem)
+        if os.path.exists(target) and not force:
+            sys.exit(f"extract: {target} exists (use --force to overwrite)")
+        with SINGLE[ext](path, "rb") as src, open(target, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        print(f"{c('✓', '32')} {base} → {os.path.relpath(target)}")
+        return
+
+    # Unpack into a temp folder next to the destination, then move into place.
+    tmp = tempfile.mkdtemp(prefix=".extract-", dir=parent)
+    try:
+        if k == "tar":
+            extract_tar(path, tmp, ext)
+        elif k == "zip":
+            extract_zip(path, tmp)
+        else:
+            extract_other(path, tmp, k)
+        entries = os.listdir(tmp)
+        if here:
+            final_items = []
+            for e in entries:
+                t = os.path.join(parent, e)
+                if os.path.exists(t) and not force:
+                    sys.exit(f"extract: {t} exists (use --force to overwrite)")
+            for e in entries:
+                t = os.path.join(parent, e)
+                if os.path.exists(t):
+                    shutil.rmtree(t) if os.path.isdir(t) and not os.path.islink(t) else os.remove(t)
+                os.replace(os.path.join(tmp, e), t)
+                final_items.append(t)
+            shown = os.path.relpath(parent)
+        else:
+            # Archive already has one top folder → use it; otherwise wrap everything in a folder named after the archive.
+            single = len(entries) == 1 and os.path.isdir(os.path.join(tmp, entries[0]))
+            src = os.path.join(tmp, entries[0]) if single else tmp
+            target = os.path.join(parent, entries[0] if single else stem)
+            if os.path.exists(target):
+                if not force:
+                    i = 2
+                    while os.path.exists(f"{target}-{i}"):
+                        i += 1
+                    target = f"{target}-{i}"
+                else:
+                    shutil.rmtree(target) if os.path.isdir(target) else os.remove(target)
+            if single:
+                os.replace(src, target)
+            else:
+                os.replace(tmp, target)
+                tmp = None
+            shown = os.path.relpath(target) + "/"
+        count = sum(len(f) for _, _, f in os.walk(shown.rstrip("/") if not here else parent)) if not here else len(entries)
+        print(f"{c('✓', '32')} {base} → {shown}  ({count} {'file' if count == 1 else 'files'})")
+    finally:
+        if tmp and os.path.isdir(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def list_archive(path):
+    k, ext = kind(path)
+    if k == "tar" and ext not in (".tar.zst", ".tzst", ".tar.lz4"):
+        with tarfile.open(path) as tf:
+            for m in tf.getmembers():
+                print(f"{m.size:>12}  {m.name}{'/' if m.isdir() else ''}")
+    elif k == "zip":
+        with zipfile.ZipFile(path) as z:
+            for i in z.infolist():
+                print(f"{i.file_size:>12}  {i.filename}")
+    elif k in ("7z", "rar", "iso"):
+        subprocess.call([need("7z", "7zz", "7za"), "l", path])
+    elif k == "tar":
+        subprocess.call(["tar", "-tvf", path])
+    else:
+        sys.exit(f"extract: can't list this kind of file")
+
+
+def pack(sources, out):
+    out = os.path.abspath(out)
+    n = out.lower()
+    if n.endswith(".zip"):
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for s in sources:
+                s = os.path.abspath(s)
+                base = os.path.dirname(s)
+                if os.path.isdir(s):
+                    for root, _, fs in os.walk(s):
+                        z.write(root, os.path.relpath(root, base))
+                        for f in fs:
+                            z.write(os.path.join(root, f), os.path.relpath(os.path.join(root, f), base))
+                else:
+                    z.write(s, os.path.basename(s))
+    elif n.endswith((".tar.zst", ".tzst")):
+        with open(out, "wb") as f:
+            p = subprocess.Popen([need("zstd"), "-q", "-T0", "-c"], stdin=subprocess.PIPE, stdout=f)
+            with tarfile.open(fileobj=p.stdin, mode="w|") as tf:
+                for s in sources:
+                    tf.add(s, arcname=os.path.basename(os.path.abspath(s)))
+            p.stdin.close()
+            if p.wait():
+                sys.exit("extract: zstd failed")
+    else:
+        mode = {".tar.gz": "w:gz", ".tgz": "w:gz", ".tar.bz2": "w:bz2", ".tar.xz": "w:xz", ".txz": "w:xz", ".tar": "w"}
+        m = next((v for k, v in mode.items() if n.endswith(k)), None)
+        if not m:
+            sys.exit("extract: --pack supports .zip .tar .tar.gz .tar.bz2 .tar.xz .tar.zst")
+        with tarfile.open(out, m) as tf:
+            for s in sources:
+                tf.add(s, arcname=os.path.basename(os.path.abspath(s)))
+    print(f"{c('✓', '32')} created {os.path.relpath(out)} ({os.path.getsize(out) / 1048576:.1f} MiB)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="extract", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Unpack any archive safely into its own folder.",
+                                 epilog="""examples:
+  extract data.tar.gz                 → data/ (never sprays files into the current folder)
+  extract a.zip b.7z c.rar            several at once
+  extract model.tar.zst -d ~/models   into another folder
+  extract dump.zip --here             put the contents directly here
+  extract -l release.tar.xz           list contents only
+  extract --pack out.tar.gz src/ README.md    create an archive (.zip .tar.gz .tar.xz .tar.zst …)
+
+formats: tar(.gz .bz2 .xz .zst .lz4) zip jar whl 7z rar gz bz2 xz zst lz4 deb rpm iso
+(7z/rar/zst need the 7z, unrar or zstd programs). Unsafe paths ('..', absolute) are refused.""")
+    ap.add_argument("files", nargs="+")
+    ap.add_argument("-d", "--dir", help="put results in this folder")
+    ap.add_argument("--here", action="store_true", help="extract contents directly, without a wrapping folder")
+    ap.add_argument("-f", "--force", action="store_true", help="overwrite existing files/folders")
+    ap.add_argument("-l", "--list", action="store_true", help="only list contents")
+    ap.add_argument("--pack", metavar="ARCHIVE", help="create ARCHIVE from the given files instead")
+    a = ap.parse_args()
+    if a.pack:
+        return pack(a.files, a.pack)
+    for f in a.files:
+        if a.list:
+            list_archive(f)
+        else:
+            unpack(f, a.dir, a.here, a.force)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        sys.exit(130)
+    except (tarfile.TarError, zipfile.BadZipFile, EOFError, OSError) as e:
+        sys.exit(f"extract: {e}")

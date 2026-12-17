@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""onchange: re-run a command whenever files change (tests, builds, LaTeX, dev servers). No dependencies."""
+import argparse
+import fnmatch
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+IGNORE_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache",
+               ".tox", "dist", "build", ".idea", ".vscode", ".cache", "target", ".next"}
+IGNORE_FILES = ("*.swp", "*.swx", "*~", ".#*", "*.pyc", "*.tmp", "4913", "*.aux", "*.log", "*.synctex.gz", "*.fls", "*.fdb_latexmk")
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def scan(paths, exts, globs, ignores):
+    state = {}
+    for root in paths:
+        if os.path.isfile(root):
+            try:
+                state[root] = os.stat(root).st_mtime_ns
+            except OSError:
+                pass
+            continue
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in IGNORE_DIRS and not x.startswith(".") and not any(fnmatch.fnmatch(x, g) for g in ignores)]
+            for f in files:
+                if any(fnmatch.fnmatch(f, g) for g in IGNORE_FILES + tuple(ignores)):
+                    continue
+                if exts and not f.rsplit(".", 1)[-1] in exts:
+                    continue
+                if globs and not any(fnmatch.fnmatch(f, g) for g in globs):
+                    continue
+                p = os.path.join(d, f)
+                try:
+                    state[p] = os.stat(p).st_mtime_ns
+                except OSError:
+                    pass
+    return state
+
+
+def diff(old, new):
+    changed = [p for p in new if old.get(p) != new[p]]
+    removed = [p for p in old if p not in new]
+    return changed + removed
+
+
+def stop(proc):
+    if proc and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=5)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="onchange", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Re-run a command whenever files change.",
+                                 epilog="""examples:
+  onchange -- pytest -x                        rerun tests on any change in this folder
+  onchange -e py -- python main.py             only watch .py files
+  onchange -e tex,bib -- latexmk -pdf paper    rebuild your paper on save
+  onchange -p src -p config.yaml -- make       watch specific paths
+  onchange -r -e py -- python app.py           restart a server on change (kills the old one)
+  onchange -g '*.md' --clear -- ./build-docs.sh
+
+The command runs once at start (skip with --no-initial). Use {} in the command for the changed file:
+  onchange -e py -- ruff check {}""")
+    ap.add_argument("-p", "--path", action="append", help="file or folder to watch (default: current folder; repeatable)")
+    ap.add_argument("-e", "--ext", help="only these extensions, comma-separated (e.g. py,yaml)")
+    ap.add_argument("-g", "--glob", action="append", default=[], help="only files matching this pattern (repeatable)")
+    ap.add_argument("-i", "--ignore", action="append", default=[], help="ignore files/folders matching this pattern")
+    ap.add_argument("-r", "--restart", action="store_true", help="kill a still-running command before starting it again (servers)")
+    ap.add_argument("-c", "--clear", action="store_true", help="clear the screen before each run")
+    ap.add_argument("--no-initial", action="store_true", help="don't run once at start")
+    ap.add_argument("--interval", type=float, default=0.5, help="seconds between checks (default 0.5)")
+    ap.add_argument("--debounce", type=float, default=0.3, help="wait for this much quiet before running (default 0.3s)")
+    argv, cmd = sys.argv[1:], []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    if not cmd:
+        ap.error("give the command after --, e.g.  onchange -- make")
+    paths = [os.path.abspath(p) for p in (a.path or ["."])]
+    for p in paths:
+        if not os.path.exists(p):
+            ap.error(f"no such file or folder: {p}")
+    exts = {e.strip().lstrip(".") for e in a.ext.split(",")} if a.ext else set()
+
+    proc = None
+    runs = 0
+
+    def launch(changed):
+        nonlocal proc, runs
+        if proc and proc.poll() is None:
+            if a.restart:
+                stop(proc)
+            else:
+                proc.wait()
+        if a.clear and COLOR:
+            sys.stdout.write("\033[H\033[2J")
+        runs += 1
+        first = changed[0] if changed else ""
+        argv_ = [x.replace("{}", os.path.relpath(first) if first else "") for x in cmd] if "{}" in " ".join(cmd) else cmd
+        what = f"{os.path.relpath(first)}{f' +{len(changed) - 1}' if len(changed) > 1 else ''}" if changed else "start"
+        print(c(f"── {time.strftime('%H:%M:%S')} · {what} · $ {shlex.join(argv_)}", "36"), flush=True)
+        t0 = time.time()
+        proc = subprocess.Popen(argv_, start_new_session=True)
+        if not a.restart:
+            rc = proc.wait()
+            col = "32" if rc == 0 else "31"
+            print(c(f"── {'ok' if rc == 0 else f'exit {rc}'} in {time.time() - t0:.1f}s · watching {len(state)} files (Ctrl+C to stop)", col), flush=True)
+
+    state = scan(paths, exts, a.glob, a.ignore)
+    if not state:
+        print(c("note: no files match yet; waiting for some to appear.", "33"))
+    try:
+        if not a.no_initial:
+            launch([])
+        else:
+            print(c(f"watching {len(state)} files (Ctrl+C to stop)", "2"))
+        while True:
+            time.sleep(a.interval)
+            new = scan(paths, exts, a.glob, a.ignore)
+            changed = diff(state, new)
+            if not changed:
+                continue
+            # debounce: wait until saves settle (editors often write several times)
+            while True:
+                time.sleep(a.debounce)
+                newer = scan(paths, exts, a.glob, a.ignore)
+                more = diff(new, newer)
+                if not more:
+                    break
+                changed += [m for m in more if m not in changed]
+                new = newer
+            state = new
+            launch(changed)
+            state = scan(paths, exts, a.glob, a.ignore)  # ignore files the command itself wrote
+    except KeyboardInterrupt:
+        stop(proc)
+        print(c(f"\nstopped after {runs} run(s).", "2"))
+
+
+def _terminate(signum, frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _terminate)  # also clean up children when killed or the terminal closes
+    signal.signal(signal.SIGHUP, _terminate)
+    main()

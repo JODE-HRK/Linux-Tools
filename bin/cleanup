@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""cleanup: see how much space caches and junk take, then clean the ones you choose. Reports only, unless told to clean."""
+import argparse
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+ROOT = os.geteuid() == 0
+HOME = Path.home()
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def human(n):
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T"):
+        if n < 1024 or u == "T":
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+
+
+def du(*paths):
+    paths = [p for p in paths if os.path.exists(p)]
+    if not paths:
+        return 0
+    r = subprocess.run(["du", "-scB1", "--"] + paths, capture_output=True, text=True)
+    lines = r.stdout.strip().splitlines()
+    return int(lines[-1].split()[0]) if lines else 0
+
+
+def old_files(folder, days):
+    cutoff = time.time() - days * 86400
+    out = []
+    for root, dirs, files in os.walk(folder):
+        for f in files:
+            p = os.path.join(root, f)
+            try:
+                st = os.lstat(p)
+                if st.st_mtime < cutoff and st.st_atime < cutoff:
+                    out.append((p, st.st_size))
+            except OSError:
+                pass
+    return out
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def rm_contents(*folders):
+    for f in folders:
+        if not os.path.isdir(f):
+            continue
+        for e in os.scandir(f):
+            try:
+                shutil.rmtree(e.path) if e.is_dir(follow_symlinks=False) else os.remove(e.path)
+            except OSError:
+                pass
+
+
+def pkg_manager():
+    for pm in ("apt-get", "dnf", "yum", "pacman", "zypper"):
+        if shutil.which(pm):
+            return pm
+    return None
+
+
+# Each item: key, label, size function, clean function, needs_root, safe (included in --safe)
+def items():
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache")
+    pm = pkg_manager()
+    its = []
+
+    def add(key, label, size, clean, root=False, safe=True, note=""):
+        its.append(dict(key=key, label=label, size=size, clean=clean, root=root, safe=safe, note=note))
+
+    if pm:
+        cache = {"apt-get": ["/var/cache/apt/archives"], "dnf": ["/var/cache/dnf"], "yum": ["/var/cache/yum"],
+                 "pacman": ["/var/cache/pacman/pkg"], "zypper": ["/var/cache/zypp/packages"]}[pm]
+        cmd = {"apt-get": ["apt-get", "clean"], "dnf": ["dnf", "clean", "all"], "yum": ["yum", "clean", "all"],
+               "pacman": ["pacman", "-Scc", "--noconfirm"], "zypper": ["zypper", "clean", "--all"]}[pm]
+        add("packages", f"downloaded packages ({pm})", lambda: du(*cache), lambda: run(cmd), root=True)
+    if shutil.which("journalctl"):
+        def j_size():  # archived journal files last written more than 2 weeks ago
+            cutoff = time.time() - 14 * 86400
+            files = glob.glob("/var/log/journal/*/*.journal*") + glob.glob("/run/log/journal/*/*.journal*")
+            return sum(os.path.getsize(f) for f in files if "@" in os.path.basename(f) and os.path.getmtime(f) < cutoff)
+        add("journal", "system logs (journald) older than 2 weeks", j_size,
+            lambda: run(["journalctl", "--vacuum-time=2weeks"]), root=True, note="keeps the last 2 weeks")
+    add("oldlogs", "rotated old logs (/var/log/*.gz, *.1)", lambda: sum(os.path.getsize(p) for p in rotated_logs()),
+        lambda: [os.remove(p) for p in rotated_logs()], root=True)
+    add("coredumps", "crash dumps", lambda: du("/var/lib/systemd/coredump", "/var/crash"),
+        lambda: rm_contents("/var/lib/systemd/coredump", "/var/crash"), root=True)
+    add("tmp", "files in /tmp unused for 10+ days", lambda: sum(s for _, s in old_files("/tmp", 10)),
+        lambda: [os.remove(p) for p, _ in old_files("/tmp", 10)], note="only files untouched for 10 days")
+    add("trash", "your Trash", lambda: du(HOME / ".local/share/Trash"), lambda: rm_contents(HOME / ".local/share/Trash/files", HOME / ".local/share/Trash/info"))
+    add("thumbnails", "image thumbnails cache", lambda: du(xdg_cache / "thumbnails"), lambda: rm_contents(xdg_cache / "thumbnails"))
+    add("pip", "pip download cache", lambda: du(xdg_cache / "pip"),
+        lambda: run([sys.executable, "-m", "pip", "cache", "purge"]) if du(xdg_cache / "pip") else None)
+    add("uv", "uv cache", lambda: du(xdg_cache / "uv"), lambda: run(["uv", "cache", "clean"]) if shutil.which("uv") else rm_contents(xdg_cache / "uv"))
+    conda = shutil.which("conda") or shutil.which("mamba")
+    conda_pkgs = [p for p in (HOME / "miniconda3/pkgs", HOME / "anaconda3/pkgs", HOME / "miniforge3/pkgs", HOME / ".conda/pkgs") if p.exists()]
+    if conda or conda_pkgs:
+        add("conda", "conda package cache & tarballs", lambda: du(*conda_pkgs),
+            lambda: run([conda, "clean", "--all", "-y"]) if conda else rm_contents(*conda_pkgs))
+    add("npm", "npm cache", lambda: du(HOME / ".npm/_cacache"), lambda: run(["npm", "cache", "clean", "--force"]) if shutil.which("npm") else rm_contents(HOME / ".npm/_cacache"))
+    add("yarn", "yarn/pnpm caches", lambda: du(xdg_cache / "yarn", HOME / ".local/share/pnpm/store"),
+        lambda: rm_contents(xdg_cache / "yarn"))
+    add("go", "Go build cache", lambda: du(xdg_cache / "go-build"), lambda: run(["go", "clean", "-cache"]) if shutil.which("go") else rm_contents(xdg_cache / "go-build"))
+    add("cargo", "Rust cargo registry cache", lambda: du(HOME / ".cargo/registry/cache"), lambda: rm_contents(HOME / ".cargo/registry/cache"))
+    add("pycache", "__pycache__ folders under your home", lambda: du(*pycaches()), lambda: [shutil.rmtree(p, ignore_errors=True) for p in pycaches()])
+    add("torch", "PyTorch hub / compile caches", lambda: du(xdg_cache / "torch/kernels", xdg_cache / "torch_extensions"),
+        lambda: rm_contents(xdg_cache / "torch/kernels", xdg_cache / "torch_extensions"))
+    hf = Path(os.environ.get("HF_HOME") or xdg_cache / "huggingface")
+    add("huggingface", "Hugging Face models & datasets", lambda: du(hf / "hub", hf / "datasets"), lambda: rm_contents(hf / "hub", hf / "datasets"),
+        safe=False, note="re-downloaded when needed; clean only if you're sure")
+    if shutil.which("docker"):
+        def d_size():
+            r = run(["docker", "system", "df", "--format", "{{.Reclaimable}}"])
+            import re
+            total = 0
+            for line in r.stdout.splitlines():
+                m = re.match(r"([\d.]+)([kMGT]?B)", line)
+                if m:
+                    total += float(m.group(1)) * {"B": 1, "kB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12}[m.group(2)]
+            return int(total)
+        add("docker", "Docker: stopped containers, dangling images, build cache", d_size,
+            lambda: run(["docker", "system", "prune", "-f"]), safe=False, note="removes stopped containers")
+    if shutil.which("snap"):
+        add("snap", "disabled old snap revisions", lambda: sum(du(f"/var/lib/snapd/snaps/{n}_{r}.snap") for n, r in old_snaps()),
+            lambda: [run(["snap", "remove", n, f"--revision={r}"]) for n, r in old_snaps()], root=True)
+    return its
+
+
+def rotated_logs():
+    pats = ["/var/log/**/*.gz", "/var/log/**/*.[0-9]", "/var/log/**/*.old", "/var/log/**/*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]"]
+    return sorted({p for pat in pats for p in glob.glob(pat, recursive=True) if os.path.isfile(p)})
+
+
+def pycaches():
+    out = []
+    for root, dirs, _ in os.walk(HOME):
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".cache", "miniconda3", "anaconda3", ".local", ".conda")]
+        if "__pycache__" in dirs:
+            out.append(os.path.join(root, "__pycache__"))
+            dirs.remove("__pycache__")
+    return out
+
+
+def old_snaps():
+    out = []
+    for line in run(["snap", "list", "--all"]).stdout.splitlines()[1:]:
+        p = line.split()
+        if len(p) >= 6 and "disabled" in p[-1]:
+            out.append((p[0], p[2]))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="cleanup", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="See what caches and junk take space; clean what you choose.",
+                                 epilog="""examples:
+  cleanup                       report only (changes nothing)
+  cleanup pip conda npm         clean those
+  cleanup --safe                clean everything marked safe (asks first)
+  sudo cleanup --safe           also system items: package cache, old logs, crash dumps
+  cleanup huggingface -y        clean an item that isn't 'safe' (models get re-downloaded)""")
+    ap.add_argument("clean", nargs="*", metavar="ITEM", help="items to clean (keys from the report)")
+    ap.add_argument("--safe", action="store_true", help="clean every item marked safe")
+    ap.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    a = ap.parse_args()
+
+    its = items()
+    keys = {i["key"]: i for i in its}
+    bad = [k for k in a.clean if k not in keys]
+    if bad:
+        sys.exit(f"cleanup: unknown item(s): {', '.join(bad)}. Choose from: {', '.join(keys)}")
+
+    if sys.stdout.isatty():
+        print(c("measuring…", "2"), end="\r", flush=True)
+    sizes = {}
+    for i in its:
+        try:
+            sizes[i["key"]] = i["size"]() or 0
+        except Exception:
+            sizes[i["key"]] = 0
+    shown = [i for i in its if sizes[i["key"]] > 0]
+    if sys.stdout.isatty():
+        print(" " * 20, end="\r")
+    if not a.clean and not a.safe:
+        if not shown:
+            print("Nothing to clean. 🎉" if COLOR else "Nothing to clean.")
+            return
+        print(c(f"{'ITEM':<12} {'SIZE':>8}  WHAT", "2"))
+        for i in sorted(shown, key=lambda i: -sizes[i["key"]]):
+            flags = []
+            if i["root"] and not ROOT:
+                flags.append(c("needs sudo", "33"))
+            if not i["safe"]:
+                flags.append(c("think first", "31"))
+            if i["note"]:
+                flags.append(c(i["note"], "2"))
+            print(f"{i['key']:<12} {human(sizes[i['key']]):>8}  {i['label']}" + (f"  ({'; '.join(flags)})" if flags else ""))
+        safe_total = sum(sizes[i["key"]] for i in shown if i["safe"] and (ROOT or not i["root"]))
+        print(c(f"\n{human(safe_total)} can be freed with:  cleanup --safe" + ("" if ROOT else "   (sudo cleanup --safe for system items too)"), "1"))
+        print(c("or pick items:  cleanup pip npm …", "2"))
+        return
+
+    chosen = [keys[k] for k in a.clean] if a.clean else [i for i in shown if i["safe"]]
+    chosen = [i for i in chosen if sizes[i["key"]] > 0]
+    skipped = [i for i in chosen if i["root"] and not ROOT]
+    chosen = [i for i in chosen if not (i["root"] and not ROOT)]
+    for i in skipped:
+        print(c(f"skipping {i['key']}: needs sudo", "33"))
+    if not chosen:
+        print("Nothing to clean.")
+        return
+    total = sum(sizes[i["key"]] for i in chosen)
+    print("Will clean: " + ", ".join(f"{i['key']} ({human(sizes[i['key']])})" for i in chosen))
+    if not a.yes:
+        if not sys.stdin.isatty():
+            sys.exit("cleanup: add -y to confirm when not running in a terminal")
+        if input(f"Free about {human(total)}? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Nothing changed.")
+            return
+    freed = 0
+    for i in chosen:
+        before = sizes[i["key"]]
+        try:
+            i["clean"]()
+        except Exception as e:
+            print(c(f"✗ {i['key']}: {e}", "31"))
+            continue
+        after = i["size"]() or 0
+        freed += max(0, before - after)
+        print(f"{c('✓', '32')} {i['key']}: freed {human(max(0, before - after))}")
+    print(c(f"\nFreed {human(freed)} in total.", "1"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

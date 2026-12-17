@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""sysinfo: one-screen overview of this machine: OS, CPU, memory, disks, GPUs, network, top processes."""
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def run(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def human(n, unit="B"):
+    n = float(n)
+    for u in ("", "K", "M", "G", "T", "P"):
+        if abs(n) < 1024 or u == "P":
+            return f"{n:.0f}{u}{unit}" if u == "" else f"{n:.1f}{u}{unit}"
+        n /= 1024
+
+
+def bar(frac, width=24):
+    frac = max(0.0, min(1.0, frac))
+    fill = round(frac * width)
+    col = "32" if frac < 0.7 else "33" if frac < 0.9 else "31"
+    return c("█" * fill, col) + c("░" * (width - fill), "2") + f" {frac * 100:5.1f}%"
+
+
+def duration(sec):
+    sec = int(sec)
+    d, sec = divmod(sec, 86400)
+    h, sec = divmod(sec, 3600)
+    m = sec // 60
+    return (f"{d}d " if d else "") + f"{h}h {m}m"
+
+
+# ---------------------------------------------------------------- collectors
+def host_info():
+    osr = dict(re.findall(r'^(\w+)="?([^"\n]*)"?', read("/etc/os-release"), re.M))
+    up = float(read("/proc/uptime", "0").split()[0] or 0)
+    virt = run(["systemd-detect-virt"]).strip() if shutil.which("systemd-detect-virt") else ""
+    return {
+        "hostname": socket.gethostname(),
+        "os": osr.get("PRETTY_NAME") or platform.platform(),
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "virtualization": virt if virt and virt != "none" else "bare metal",
+        "uptime_s": int(up),
+        "users_logged_in": len({l.split()[0] for l in run(["who"]).splitlines() if l.strip()}),
+    }
+
+
+def cpu_times():
+    v = [int(x) for x in read("/proc/stat").splitlines()[0].split()[1:]]
+    idle = v[3] + (v[4] if len(v) > 4 else 0)
+    return sum(v), idle
+
+
+def cpu_info():
+    txt = read("/proc/cpuinfo")
+    model = (re.search(r"model name\s*:\s*(.+)", txt) or re.search(r"Hardware\s*:\s*(.+)", txt))
+    sockets = len(set(re.findall(r"physical id\s*:\s*(\d+)", txt))) or 1
+    cores = len(set(re.findall(r"physical id\s*:\s*(\d+)[\s\S]*?core id\s*:\s*(\d+)", txt))) or os.cpu_count()
+    t1, i1 = cpu_times()
+    time.sleep(0.25)
+    t2, i2 = cpu_times()
+    usage = 1 - (i2 - i1) / max(1, t2 - t1)
+    load = os.getloadavg()
+    return {"model": model.group(1).strip() if model else platform.processor() or "unknown",
+            "sockets": sockets, "cores": cores, "threads": os.cpu_count(), "usage": round(usage, 3),
+            "load": [round(x, 2) for x in load]}
+
+
+def mem_info():
+    m = {k: int(v) * 1024 for k, v in re.findall(r"^(\w+):\s+(\d+) kB", read("/proc/meminfo"), re.M)}
+    total, avail = m.get("MemTotal", 0), m.get("MemAvailable", m.get("MemFree", 0))
+    return {"total": total, "used": total - avail, "available": avail,
+            "swap_total": m.get("SwapTotal", 0), "swap_used": m.get("SwapTotal", 0) - m.get("SwapFree", 0)}
+
+
+REAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "f2fs",
+           "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "overlay", "reiserfs", "jfs", "lustre", "gpfs", "ceph", "fuse.ceph"}
+
+
+def disk_info():
+    out, seen = [], set()
+    for line in read("/proc/mounts").splitlines():
+        dev, mnt, fs = line.split()[:3]
+        mnt = mnt.replace("\\040", " ")
+        if fs not in REAL_FS or (fs == "overlay" and mnt != "/"):
+            continue
+        try:
+            st = os.statvfs(mnt)
+        except OSError:
+            continue
+        key = (st.f_blocks, st.f_bfree, dev)
+        if key in seen or st.f_blocks == 0:
+            continue
+        seen.add(key)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        out.append({"mount": mnt, "device": dev, "fs": fs, "total": total, "used": total - st.f_bfree * st.f_frsize,
+                    "free": free, "inodes_used": 1 - st.f_ffree / st.f_files if st.f_files else 0})
+    return sorted(out, key=lambda d: d["mount"])
+
+
+def gpu_info():
+    smi = os.environ.get("NVIDIA_SMI", "nvidia-smi")
+    if not shutil.which(smi):
+        return []
+    q = run([smi, "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+             "--format=csv,noheader,nounits"])
+    gpus = []
+    for line in q.strip().splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 7:
+            continue
+        num = lambda x: float(x) if re.fullmatch(r"[\d.]+", x) else None
+        gpus.append({"index": int(p[0]), "name": p[1], "util": num(p[2]), "mem_used": num(p[3]), "mem_total": num(p[4]),
+                     "temp": num(p[5]), "power": num(p[6])})
+    return gpus
+
+
+def net_info():
+    ifaces = []
+    for line in run(["ip", "-o", "addr", "show"]).splitlines():
+        m = re.match(r"\d+:\s+(\S+)\s+(inet6?)\s+(\S+)", line)
+        if m and m.group(1) != "lo" and not m.group(3).startswith("fe80"):
+            ifaces.append({"iface": m.group(1), "family": m.group(2), "address": m.group(3)})
+    gw = re.search(r"default via (\S+) dev (\S+)", run(["ip", "route", "show", "default"]))
+    dns = re.findall(r"^nameserver\s+(\S+)", read("/etc/resolv.conf"), re.M)
+    return {"interfaces": ifaces, "gateway": gw.group(1) if gw else None, "gateway_iface": gw.group(2) if gw else None,
+            "dns": dns}
+
+
+def public_ip():
+    import urllib.request
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip", "https://ipinfo.io/ip"):
+        try:
+            with urllib.request.urlopen(url, timeout=4) as r:
+                ip = r.read().decode().strip()
+                if re.fullmatch(r"[\d.:a-fA-F]+", ip):
+                    return ip
+        except Exception:
+            continue
+    return None
+
+
+def top_procs(n=5):
+    out = run(["ps", "-eo", "pid,user:12,pcpu,pmem,rss,etime,comm", "--sort=-pcpu", "--no-headers"])
+    rows = []
+    for line in out.splitlines()[:n]:
+        p = line.split(None, 6)
+        if len(p) == 7:
+            rows.append({"pid": int(p[0]), "user": p[1], "cpu": float(p[2]), "mem": float(p[3]),
+                         "rss": int(p[4]) * 1024, "elapsed": p[5], "command": p[6]})
+    return rows
+
+
+# ---------------------------------------------------------------- output
+def section(title):
+    print("\n" + c(title, "1;36"))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="sysinfo", description="One-screen overview of this machine.",
+                                 epilog="examples:\n  sysinfo\n  sysinfo --public-ip\n  sysinfo --json | jq .memory\n  sysinfo -n 10   (show 10 top processes)",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--public-ip", action="store_true", help="also look up the public IP (makes a web request)")
+    ap.add_argument("-n", "--top", type=int, default=5, help="number of top processes (default 5, 0 to hide)")
+    a = ap.parse_args()
+
+    data = {"host": host_info(), "cpu": cpu_info(), "memory": mem_info(), "disks": disk_info(), "gpus": gpu_info(),
+            "network": net_info(), "top_processes": top_procs(a.top) if a.top else []}
+    if a.public_ip:
+        data["network"]["public_ip"] = public_ip()
+    if a.json:
+        print(json.dumps(data, indent=2))
+        return
+
+    h, cpu, mem = data["host"], data["cpu"], data["memory"]
+    print(c(f"{h['hostname']}", "1") + f"  ·  {h['os']}  ·  kernel {h['kernel']} ({h['arch']})  ·  {h['virtualization']}")
+    print(f"up {duration(h['uptime_s'])}  ·  {h['users_logged_in']} user(s) logged in")
+
+    section("CPU")
+    print(f"  {cpu['model']}")
+    print(f"  {cpu['sockets']} socket(s), {cpu['cores']} cores, {cpu['threads']} threads")
+    print(f"  usage {bar(cpu['usage'])}   load {cpu['load'][0]} / {cpu['load'][1]} / {cpu['load'][2]} (1/5/15 min)")
+
+    section("Memory")
+    print(f"  RAM   {bar(mem['used'] / max(1, mem['total']))}  {human(mem['used'])} of {human(mem['total'])}, {human(mem['available'])} available")
+    if mem["swap_total"]:
+        print(f"  swap  {bar(mem['swap_used'] / mem['swap_total'])}  {human(mem['swap_used'])} of {human(mem['swap_total'])}")
+    else:
+        print("  swap  none")
+
+    section("Disks")
+    w = max([len(d["mount"]) for d in data["disks"]] + [5])
+    for d in data["disks"]:
+        warn = c("  inodes nearly full!", "31") if d["inodes_used"] > 0.9 else ""
+        print(f"  {d['mount']:<{w}}  {bar(d['used'] / max(1, d['total']))}  {human(d['free'])} free of {human(d['total'])}  {c(d['fs'], '2')}{warn}")
+
+    if data["gpus"]:
+        section("GPUs")
+        for g in data["gpus"]:
+            mem_frac = (g["mem_used"] or 0) / (g["mem_total"] or 1)
+            print(f"  [{g['index']}] {g['name']}  util {g['util'] or 0:3.0f}%  mem {bar(mem_frac, 16)} "
+                  f"{(g['mem_used'] or 0) / 1024:.1f}/{(g['mem_total'] or 0) / 1024:.1f} GiB  "
+                  f"{g['temp'] or '-'}°C  {g['power'] or '-'} W")
+
+    section("Network")
+    net = data["network"]
+    for i in net["interfaces"]:
+        print(f"  {i['iface']:<12} {i['address']}")
+    print(f"  gateway {net['gateway'] or 'none'}" + (f" via {net['gateway_iface']}" if net["gateway_iface"] else "")
+          + f"  ·  DNS {', '.join(net['dns']) or 'none'}")
+    if a.public_ip:
+        print(f"  public IP {net.get('public_ip') or 'unknown (offline?)'}")
+
+    if data["top_processes"]:
+        section("Top processes (by CPU)")
+        print(c(f"  {'PID':>7} {'USER':<12} {'CPU%':>6} {'MEM%':>5} {'RSS':>7} {'TIME':>11}  COMMAND", "2"))
+        for p in data["top_processes"]:
+            print(f"  {p['pid']:>7} {p['user']:<12} {p['cpu']:>6.1f} {p['mem']:>5.1f} {human(p['rss']):>7} {p['elapsed']:>11}  {p['command']}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass

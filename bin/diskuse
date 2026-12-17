@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""diskuse: find what is using disk space: biggest folders, biggest files, or totals by file type."""
+import argparse
+import heapq
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def human(n):
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T"):
+        if n < 1024 or u == "T":
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+
+
+def parse_size(s):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?", s.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError("size like 100M, 1.5G, 500K")
+    return int(float(m.group(1)) * 1024 ** " kmgt".index(m.group(2) or " "))
+
+
+def bar(frac, width=20):
+    n = round(max(0, min(1, frac)) * width)
+    return c("█" * n, "36") + c("░" * (width - n), "2")
+
+
+def walk(root, one_fs, errors):
+    """Yield (path, stat) for every regular file below root, without following symlinks."""
+    dev = os.lstat(root).st_dev
+    stack = [root]
+    seen_inodes = set()
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            errors[0] += 1
+            continue
+        with it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    errors[0] += 1
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if not one_fs or st.st_dev == dev:
+                        stack.append(e.path)
+                elif stat.S_ISREG(st.st_mode):
+                    if st.st_nlink > 1:  # count hard-linked files once
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen_inodes:
+                            continue
+                        seen_inodes.add(key)
+                    yield e.path, st
+
+
+def disk_size(st):
+    return st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
+
+
+def children_sizes(root, one_fs):
+    """Size of each direct child of root. Uses du when available (fast), else walks."""
+    if shutil.which("du"):
+        cmd = ["du", "-B1", "-d1"] + (["-x"] if one_fs else []) + ["--", root]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        sizes = {}
+        for line in r.stdout.splitlines():
+            n, _, p = line.partition("\t")
+            if n.isdigit():
+                sizes[p] = int(n)
+        total = sizes.pop(root.rstrip("/") or "/", None) or sizes.pop(root, None)
+        # du -d1 lists only directories; add top-level files.
+        try:
+            for e in os.scandir(root):
+                if not e.is_dir(follow_symlinks=False):
+                    try:
+                        sizes[e.path] = disk_size(e.stat(follow_symlinks=False))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        denied = r.stderr.count("Permission denied")
+        return sizes, total if total is not None else sum(sizes.values()), denied
+    errors = [0]
+    sizes = {}
+    for e in os.scandir(root):
+        try:
+            if e.is_dir(follow_symlinks=False):
+                sizes[e.path] = sum(disk_size(st) for _, st in walk(e.path, one_fs, errors))
+            else:
+                sizes[e.path] = disk_size(e.stat(follow_symlinks=False))
+        except OSError:
+            errors[0] += 1
+    return sizes, sum(sizes.values()), errors[0]
+
+
+def show_fs(root):
+    try:
+        u = shutil.disk_usage(root)
+        print(c(f"filesystem: {human(u.used)} used of {human(u.total)}, {human(u.free)} free ({u.used / u.total * 100:.0f}% full)", "2"))
+    except OSError:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="diskuse", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Find what is using disk space.",
+                                 epilog="""examples:
+  diskuse                       biggest folders/files in the current folder
+  diskuse ~ -n 30               top 30 in your home
+  diskuse / -x                  whole system, staying on the root filesystem (use sudo for all of it)
+  diskuse ~ --files             biggest single files anywhere below ~
+  diskuse ~ --files --older 180 --min 100M   big files untouched for 6 months
+  diskuse ~/data --by-type      totals per file extension (.pt, .ckpt, .mp4, …)""")
+    ap.add_argument("path", nargs="?", default=".")
+    ap.add_argument("-n", "--top", type=int, default=20, help="how many entries to show (default 20)")
+    ap.add_argument("-x", "--one-fs", action="store_true", help="don't cross into other mounted filesystems")
+    ap.add_argument("--files", action="store_true", help="list the biggest files below PATH")
+    ap.add_argument("--by-type", action="store_true", help="total size per file extension")
+    ap.add_argument("--older", type=float, metavar="DAYS", help="with --files: only files not modified for DAYS days")
+    ap.add_argument("--min", type=parse_size, default=0, metavar="SIZE", help="with --files: only files at least SIZE (e.g. 100M)")
+    a = ap.parse_args()
+    root = os.path.abspath(os.path.expanduser(a.path))
+    if not os.path.isdir(root):
+        sys.exit(f"diskuse: not a folder: {root}")
+    show_fs(root)
+    t0 = time.time()
+
+    if a.files or a.by_type:
+        errors = [0]
+        cutoff = time.time() - a.older * 86400 if a.older else None
+        heap, types, total, count = [], {}, 0, 0
+        for path, st in walk(root, a.one_fs, errors):
+            size = disk_size(st)
+            total += size
+            count += 1
+            if a.by_type:
+                name = os.path.basename(path)
+                ext = name.rsplit(".", 1)[-1].lower() if "." in name.lstrip(".") else "(no extension)"
+                if len(ext) > 12 or not re.fullmatch(r"[a-z0-9_+-]+|\(no extension\)", ext):
+                    ext = "(other)"
+                t = types.setdefault(ext, [0, 0])
+                t[0] += size
+                t[1] += 1
+                continue
+            if size < a.min or (cutoff and st.st_mtime > cutoff):
+                continue
+            item = (size, path, st.st_mtime)
+            if len(heap) < a.top:
+                heapq.heappush(heap, item)
+            elif item > heap[0]:
+                heapq.heapreplace(heap, item)
+        if a.by_type:
+            rows = sorted(types.items(), key=lambda kv: -kv[1][0])[:a.top]
+            top = rows[0][1][0] if rows else 1
+            for ext, (size, n) in rows:
+                print(f"{human(size):>8}  {bar(size / top)}  {n:>8} files  .{ext}" if not ext.startswith("(") else
+                      f"{human(size):>8}  {bar(size / top)}  {n:>8} files  {ext}")
+        else:
+            rows = sorted(heap, reverse=True)
+            if not rows:
+                print("No files match.")
+            top = rows[0][0] if rows else 1
+            for size, path, mtime in rows:
+                age = int((time.time() - mtime) / 86400)
+                print(f"{human(size):>8}  {bar(size / top)}  {c(f'{age:>5}d old', '2')}  {os.path.relpath(path, root)}")
+        print(c(f"\n{count} files, {human(total)} in total · {time.time() - t0:.1f}s"
+                + (f" · {errors[0]} unreadable (try sudo)" if errors[0] else ""), "2"))
+        return
+
+    sizes, total, denied = children_sizes(root, a.one_fs)
+    rows = sorted(sizes.items(), key=lambda kv: -kv[1])
+    total = total or 1
+    for path, size in rows[:a.top]:
+        name = os.path.basename(path) + ("/" if os.path.isdir(path) and not os.path.islink(path) else "")
+        print(f"{human(size):>8}  {bar(size / total)}  {size / total * 100:5.1f}%  {c(name, '1') if name.endswith('/') else name}")
+    if len(rows) > a.top:
+        rest = sum(s for _, s in rows[a.top:])
+        print(c(f"{human(rest):>8}  {len(rows) - a.top} more entries", "2"))
+    print(c(f"\n{human(total)} in {root} · {time.time() - t0:.1f}s" + (f" · {denied} folders unreadable (try sudo)" if denied else ""), "2"))
+    if rows and os.path.isdir(rows[0][0]):
+        print(c(f"next: diskuse {rows[0][0]}", "2"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass

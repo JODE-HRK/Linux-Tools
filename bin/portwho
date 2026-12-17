@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""portwho: what is listening on which port, and free a port by stopping its process."""
+import argparse
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+def proc_info(pid):
+    info = {"pid": pid, "user": "?", "cmd": "?"}
+    try:
+        info["user"] = pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
+    except (OSError, KeyError):
+        pass
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            info["cmd"] = f.read().replace(b"\0", b" ").decode(errors="replace").strip() or "?"
+    except OSError:
+        pass
+    return info
+
+
+def from_ss():
+    out = subprocess.run(["ss", "-H", "-tulpn"], capture_output=True, text=True).stdout
+    rows = []
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) < 5:
+            continue
+        proto, state, local = p[0], p[1], p[4]
+        if proto == "udp" and state not in ("UNCONN", "ESTAB"):
+            continue
+        addr, _, port = local.rpartition(":")
+        pids = [(int(pid), name) for name, pid in re.findall(r'\("([^"]*)",pid=(\d+)', line)]
+        rows.append({"proto": proto, "addr": addr.strip("[]") or "*", "port": int(port) if port.isdigit() else 0,
+                     "procs": [dict(proc_info(pid), name=name) for pid, name in dict(pids).items()] if pids else []})
+    return rows
+
+
+def from_proc():
+    """Fallback without ss: read /proc/net and map socket inodes to processes."""
+    inode_pid = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+                if link.startswith("socket:["):
+                    inode_pid[link[8:-1]] = int(pid)
+        except OSError:
+            continue
+    rows = []
+    for proto, fname, v6 in (("tcp", "tcp", False), ("tcp", "tcp6", True), ("udp", "udp", False), ("udp", "udp6", True)):
+        try:
+            lines = open(f"/proc/net/{fname}").read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            p = line.split()
+            local, state, inode = p[1], p[3], p[9]
+            if proto == "tcp" and state != "0A":  # LISTEN
+                continue
+            if proto == "udp" and state != "07":
+                continue
+            hexip, hexport = local.split(":")
+            raw = bytes.fromhex(hexip)
+            if v6:
+                ip = socket.inet_ntop(socket.AF_INET6, b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4)))
+            else:
+                ip = socket.inet_ntop(socket.AF_INET, raw[::-1])
+            pid = inode_pid.get(inode)
+            rows.append({"proto": proto, "addr": ip, "port": int(hexport, 16),
+                         "procs": [dict(proc_info(pid), name=proc_info(pid)["cmd"].split(" ")[0].rsplit("/", 1)[-1])] if pid else []})
+    return rows
+
+
+def listeners():
+    rows = from_ss() if shutil.which("ss") else from_proc()
+    seen, out = set(), []
+    for r in sorted(rows, key=lambda r: (r["port"], r["proto"], r["addr"])):
+        norm = "*" if r["addr"] in ("*", "0.0.0.0", "::") else "lo" if r["addr"] in ("127.0.0.1", "::1") else r["addr"]
+        k = (r["proto"], norm, r["port"], tuple(sorted(p["pid"] for p in r["procs"])))  # merge IPv4/IPv6 twins
+        if k not in seen:
+            seen.add(k)
+            out.append(r)
+    return out
+
+
+def port_free(port):
+    for fam, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((addr, port))
+        except OSError as e:
+            if e.errno == 98:  # EADDRINUSE
+                return False
+        finally:
+            s.close()
+    return True
+
+
+def scope(addr):
+    if addr in ("*", "0.0.0.0", "::"):
+        return c("all interfaces", "33")
+    if addr.startswith("127.") or addr == "::1":
+        return "localhost only"
+    return addr
+
+
+def show(rows):
+    if not rows:
+        print("Nothing found.")
+        return
+    print(c(f"{'PORT':>6}  {'PROTO':<5}  {'LISTENING ON':<20}  {'PID':>7}  {'USER':<10}  COMMAND", "2"))
+    for r in rows:
+        procs = r["procs"] or [{"pid": "-", "user": "-", "cmd": c("(process hidden; run with sudo to see it)", "2")}]
+        for p in procs:
+            cmd = p["cmd"] if len(p["cmd"]) < 70 else p["cmd"][:69] + "…"
+            print(f"{c(r['port'], '1'):>{6 + (11 if COLOR else 0)}}  {r['proto']:<5}  "
+                  f"{scope(r['addr']):<{20 + (9 if COLOR and 'all' in scope(r['addr']) else 0)}}  {p['pid']:>7}  {p['user']:<10}  {cmd}")
+
+
+def kill(port, force, yes):
+    rows = [r for r in listeners() if r["port"] == port]
+    pids = {p["pid"]: p for r in rows for p in r["procs"]}
+    if not rows:
+        print(f"Nothing is listening on port {port}.")
+        return 0
+    if not pids:
+        print(f"Port {port} is in use, but the process is hidden. Try: sudo portwho --kill {port}")
+        return 1
+    show(rows)
+    if not yes and sys.stdin.isatty():
+        if input(f"Stop {'these processes' if len(pids) > 1 else 'this process'}? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Nothing stopped.")
+            return 1
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            print(f"Not allowed to stop PID {pid} (owned by {pids[pid]['user']}). Try with sudo.")
+            return 1
+    for _ in range(30):
+        if port_free(port):
+            print(c(f"✓ port {port} is free now.", "32"))
+            return 0
+        time.sleep(0.2)
+    if not force:
+        print(f"Still in use after 6s. Force it with:  portwho --kill {port} --force")
+    else:
+        print("Still in use.")
+    return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="portwho", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description="Show what is listening on which port; free a port.",
+                                 epilog="examples:\n  portwho                 all listening ports\n  portwho 8080            who uses port 8080\n"
+                                        "  portwho 8000-9000       a range\n  portwho --kill 8080     stop whatever is on 8080\n"
+                                        "  portwho --free          print a free port (e.g. for a dev server)\n"
+                                        "  portwho --free 8888     is 8888 free? (exit 0 = free)\n\n"
+                                        "Processes of other users are only visible with sudo.")
+    ap.add_argument("ports", nargs="?", help="port or range, e.g. 8080 or 8000-9000")
+    ap.add_argument("--kill", type=int, metavar="PORT", help="stop the process(es) listening on PORT")
+    ap.add_argument("--force", action="store_true", help="with --kill: use SIGKILL instead of asking nicely")
+    ap.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    ap.add_argument("--free", nargs="?", const=0, type=int, metavar="PORT",
+                    help="check if PORT is free, or print a free port if no PORT is given")
+    ap.add_argument("--tcp", action="store_true", help="TCP only")
+    ap.add_argument("--udp", action="store_true", help="UDP only")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    a = ap.parse_args()
+
+    if a.kill is not None:
+        sys.exit(kill(a.kill, a.force, a.yes))
+    if a.free is not None:
+        if a.free:
+            free = port_free(a.free)
+            print(f"port {a.free} is {'free' if free else 'in use'}")
+            sys.exit(0 if free else 1)
+        s = socket.socket()
+        s.bind(("", 0))
+        print(s.getsockname()[1])
+        s.close()
+        return
+
+    rows = listeners()
+    if a.ports:
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", a.ports)
+        if not m:
+            ap.error("port must be a number or a range like 8000-9000")
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        rows = [r for r in rows if lo <= r["port"] <= hi]
+    if a.tcp or a.udp:
+        rows = [r for r in rows if (a.tcp and r["proto"] == "tcp") or (a.udp and r["proto"] == "udp")]
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return
+    show(rows)
+    if a.ports and not rows:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
