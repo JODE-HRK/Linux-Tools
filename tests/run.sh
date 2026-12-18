@@ -134,6 +134,53 @@ echo "autorun (dry run only)"
 has "builds a schedule" "0 9 * * 1-5" "$BIN/autorun" add t --at "weekdays 9am" --backend cron --dry-run -- echo hi
 check "rejects a bad schedule" bash -c "! '$BIN/autorun' add t --at 'banana' --backend cron --dry-run -- echo hi"
 
+echo "usermgr (view only)"
+HJ="$ROOT/tests/http-json"
+export USERMGR_LOG="$T/um.log" USERMGR_STATE="$T/um-state.json" USERMGR_BACKUPS="$T/um-bak"
+has "list shows the header" "LAST LOGIN" "$BIN/usermgr" list --all
+check "check --json is valid" bash -c "'$BIN/usermgr' check --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+"$BIN/usermgr" --read-only --port 0 --port-file "$T/um.port" --token-file "$T/um.tok" >/dev/null 2>&1 &
+for _ in $(seq 30); do [ -s "$T/um.port" ] && break; sleep 0.2; done
+UM="http://127.0.0.1:$(cat "$T/um.port")"; TK="$(cat "$T/um.tok")"
+has "serves the page" "200" "$HJ" "$UM/"
+has "API refuses requests without the key" "401" "$HJ" "$UM/api/state"
+has "API refuses a foreign Host header" "403" "$HJ" "$UM/api/state" "$TK" "" "evil.example"
+has "API lists users with the key" '"users"' "$HJ" "$UM/api/state" "$TK"
+has "view-only mode refuses changes" "403" "$HJ" "$UM/api/op" "$TK" '{"op":"create","name":"nobody2"}'
+kill %% 2>/dev/null
+
+if [ "${LT_TEST_ROOT:-}" = 1 ]; then
+  echo "usermgr (real changes: creates and deletes a test user)"
+  SUDO=(); [ "$(id -u)" -ne 0 ] && SUDO=(sudo -n)
+  TU="lt-test-$$"; R="$T/um2"; mkdir -p "$R"; chmod 755 "$T" "$R"
+  python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$R/tok"
+  "${SUDO[@]}" env USERMGR_LOG="$R/log" USERMGR_STATE="$R/state.json" USERMGR_BACKUPS="$R/bak" \
+    "$BIN/usermgr" --port 0 --port-file "$R/port" --token-file "$R/tok" >"$R/out" 2>&1 &
+  for _ in $(seq 30); do [ -s "$R/port" ] && break; sleep 0.2; done
+  UM="http://127.0.0.1:$(cat "$R/port")"; TK="$(cat "$R/tok")"
+  op() { "$HJ" "$UM/api/op" "$TK" "$1"; }
+  field() { "$HJ" "$UM/api/state" "$TK" | tail -n 1 | python3 -c "import json,sys; u=[u for u in json.load(sys.stdin)['users'] if u['name']==sys.argv[1]]; print(u[0][sys.argv[2]] if u else 'missing')" "$TU" "$1"; }
+  KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@ci"
+  has "create a user with a key" '"generated": true' op "{\"op\":\"create\",\"name\":\"$TU\",\"fullname\":\"Test User\",\"ssh_keys\":\"$KEY\"}"
+  check "the account exists" id "$TU"
+  check "authorized_keys belongs to the user" bash -c "[ \"\$(${SUDO[*]} stat -c %U /home/$TU/.ssh/authorized_keys)\" = $TU ]"
+  has "lock" "Locked" op "{\"op\":\"lock\",\"name\":\"$TU\"}"
+  has "shows as locked" "True" field locked
+  has "unlock" "Unlocked" op "{\"op\":\"unlock\",\"name\":\"$TU\"}"
+  has "shows as unlocked" "False" field locked
+  has "make admin" "now an admin" op "{\"op\":\"admin\",\"name\":\"$TU\",\"on\":true}"
+  has "is an admin" "True" field admin
+  has "reset password" '"password": "' op "{\"op\":\"password\",\"name\":\"$TU\"}"
+  has "refuses to change root" "root can't be changed" op '{"op":"lock","name":"root"}'
+  has "delete needs confirmation" "to confirm" op "{\"op\":\"delete\",\"name\":\"$TU\"}"
+  has "delete, saving the home folder" "saved to" op "{\"op\":\"delete\",\"name\":\"$TU\",\"confirm\":\"$TU\",\"remove_home\":true,\"archive\":true,\"kill\":true}"
+  check "the account is gone" bash -c "! id $TU 2>/dev/null && [ ! -e /home/$TU ]"
+  check "passwords are not in the log" bash -c "! ${SUDO[*]} grep -qE '\"[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}\"' '$R/log'"
+  "${SUDO[@]}" pkill -f "usermgr --port 0 --port-file $R/port" 2>/dev/null
+  "${SUDO[@]}" rm -rf "$R"
+  "${SUDO[@]}" userdel -r "$TU" 2>/dev/null || true
+fi
+
 echo "cleanup / netcheck"
 check "cleanup report runs" "$BIN/cleanup"
 check "netcheck runs" "$BIN/netcheck" --quick

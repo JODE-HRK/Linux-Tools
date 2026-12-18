@@ -1,0 +1,1972 @@
+#!/usr/bin/env python3
+"""usermgr: manage Linux users and groups from a web page (or the command line).
+
+Add people (one or many), reset passwords, give or take admin (sudo) rights, manage SSH keys
+and groups, lock or delete accounts, and run a health check that finds risky accounts.
+Every change is done with the standard tools (useradd, usermod, chpasswd, gpasswd, ...)
+and written to an audit log.
+"""
+import argparse
+import base64
+import collections
+import datetime
+import grp
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import pwd
+import re
+import secrets
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlparse
+
+os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":/usr/sbin:/sbin:/usr/bin:/bin"
+
+LOG_FILE = os.environ.get("USERMGR_LOG", "/var/log/usermgr.log")
+STATE_FILE = os.environ.get("USERMGR_STATE", "/var/lib/usermgr/state.json")
+BACKUP_DIR = os.environ.get("USERMGR_BACKUPS", "/var/backups/usermgr")
+NEW_NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+NOLOGIN = ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false", "/usr/bin/nologin", "/bin/nologin")
+NOTABLE_GROUPS = ("docker", "video", "render", "audio", "plugdev", "dialout", "kvm", "libvirt", "lxd", "adm",
+                  "systemd-journal", "www-data", "users", "input", "netdev", "wireshark")
+KEY_TYPE = re.compile(r"^(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp\d+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)$")
+UNSAFE_HOMES = {"/", "/home", "/root", "/usr", "/var", "/etc", "/tmp", "/opt", "/srv", "/bin", "/sbin", "/lib",
+                "/boot", "/dev", "/proc", "/sys", "/run", "/mnt", "/media", "/nonexistent", "/var/lib"}
+CFG = {"readonly": False, "readonly_reason": "", "allow_system": False, "operator": None, "loopback": True, "host": ""}
+LOCK = threading.Lock()
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+class Fail(Exception):
+    pass
+
+
+def c(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+# ----------------------------------------------------------------------------- reading the system
+
+def _login_defs():
+    d = {"UID_MIN": 1000, "UID_MAX": 60000, "GID_MIN": 1000, "GID_MAX": 60000}
+    try:
+        with open("/etc/login.defs") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0] in d and p[1].isdigit():
+                    d[p[0]] = int(p[1])
+    except OSError:
+        pass
+    return d
+
+
+DEFS = _login_defs()
+
+
+def is_person(uid):
+    return DEFS["UID_MIN"] <= uid <= DEFS["UID_MAX"]
+
+
+def is_system_gid(gid):
+    return not DEFS["GID_MIN"] <= gid <= DEFS["GID_MAX"]
+
+
+def today_days():
+    return (datetime.date.today() - datetime.date(1970, 1, 1)).days
+
+
+def day_str(n):
+    try:
+        return (datetime.date(1970, 1, 1) + datetime.timedelta(days=n)).isoformat()
+    except OverflowError:
+        return None
+
+
+def num(s):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def read_shadow():
+    try:
+        with open("/etc/shadow") as f:
+            return {p[0]: p for p in (line.rstrip("\n").split(":") for line in f) if len(p) >= 8}
+    except OSError:
+        return None
+
+
+def pw_state(h):
+    """set | locked | none (no password: key-only) | empty (logs in WITHOUT a password!) | unknown"""
+    if h is None:
+        return "unknown"
+    if h == "":
+        return "empty"
+    rest = h.lstrip("!")
+    if not rest or rest.startswith("*"):
+        return "none"
+    return "locked" if h.startswith("!") else "set"
+
+
+def admin_group():
+    for g in ("sudo", "wheel", "admin"):
+        try:
+            grp.getgrnam(g)
+            return g
+        except KeyError:
+            pass
+    return None
+
+
+def sudoers():
+    """Users named directly in sudoers files, and groups given rights with %group."""
+    files = ["/etc/sudoers"]
+    try:
+        files += sorted(os.path.join("/etc/sudoers.d", f) for f in os.listdir("/etc/sudoers.d")
+                        if "." not in f and not f.endswith("~"))
+    except OSError:
+        pass
+    users, groups = {}, set()
+    for path in files:
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith("@") or "=" not in s:
+                continue
+            first = s.split()[0]
+            if first.startswith("%"):
+                groups.add(first[1:].split(",")[0])
+                continue
+            if first.startswith("Defaults") or first.endswith("_Alias"):
+                continue
+            for u in first.split(","):
+                if u != "root":
+                    users.setdefault(u, []).append({"file": path, "rule": s, "nopasswd": "NOPASSWD" in s})
+    return users, groups
+
+
+def online_sessions():
+    res = {}
+    try:
+        out = subprocess.run(["who"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return res
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) >= 2:
+            line = line.rstrip()
+            src = line[line.rfind("(") + 1:-1] if line.endswith(")") else ""
+            res.setdefault(p[0], []).append({"tty": p[1], "from": src})
+    return res
+
+
+def proc_counts():
+    cnt = collections.Counter()
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                cnt[os.stat(f"/proc/{pid}").st_uid] += 1
+            except OSError:
+                pass
+    return cnt
+
+
+def last_logins(users):
+    """{name: (unix time, from)} from lastlog2 (newer systems) or /var/log/lastlog. None if neither exists."""
+    res, found = {}, False
+    db = "/var/lib/lastlog/lastlog2.db"
+    if os.path.exists(db):
+        try:
+            import sqlite3
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            for name, t, tty, host in con.execute("SELECT Name, Time, TTY, RemoteHost FROM Lastlog2"):
+                if t:
+                    res[name] = (int(t), host or tty or "")
+            con.close()
+            found = True
+        except Exception:
+            pass
+    try:
+        f = open("/var/log/lastlog", "rb")
+    except OSError:
+        return res if found else None
+    with f:
+        size, rec_len = os.fstat(f.fileno()).st_size, 292  # int32 time, char line[32], char host[256]
+        for pw in users:
+            off = pw.pw_uid * rec_len
+            if pw.pw_name in res or off + rec_len > size:
+                continue
+            f.seek(off)
+            rec = f.read(rec_len)
+            t = struct.unpack("=i", rec[:4])[0]
+            if t > 0:
+                host = rec[36:].split(b"\0")[0] or rec[4:36].split(b"\0")[0]
+                res[pw.pw_name] = (t, host.decode(errors="replace"))
+    return res
+
+
+def read_nofollow(path, limit=1 << 20):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        return os.read(fd, limit).decode(errors="replace")
+    finally:
+        os.close(fd)
+
+
+def parse_key(line):
+    parts = line.split()
+    for i, p in enumerate(parts):
+        if KEY_TYPE.match(p) and i + 1 < len(parts):
+            try:
+                blob = base64.b64decode(parts[i + 1], validate=True)
+            except ValueError:
+                return None
+            fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+            return {"type": p, "fingerprint": fp, "comment": " ".join(parts[i + 2:])[:200],
+                    "options": " ".join(parts[:i])[:200]}
+    return None
+
+
+def key_file(pw):
+    return os.path.join(pw.pw_dir, ".ssh", "authorized_keys")
+
+
+def read_keys(pw):
+    try:
+        text = read_nofollow(key_file(pw))
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            out.append(parse_key(line) or {"type": "?", "fingerprint": "", "comment": line.strip()[:80], "options": ""})
+    return out
+
+
+def login_shells():
+    out = []
+    try:
+        with open("/etc/shells") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("/") and os.path.exists(s) and s not in out and "nologin" not in s:
+                    out.append(s)
+    except OSError:
+        pass
+    for s in ("/bin/bash", "/bin/sh"):
+        if os.path.exists(s) and s not in out:
+            out.append(s)
+    nologin = next((s for s in NOLOGIN if os.path.exists(s)), "/bin/false")
+    return out, nologin
+
+
+def can_log_in(shell):
+    return bool(shell) and not shell.endswith(("nologin", "/false", "/sync", "/shutdown", "/halt"))
+
+
+def home_safe(pw, all_users):
+    """True if deleting this home folder can't hurt anything else."""
+    h = os.path.normpath(pw.pw_dir or "/")
+    if h in UNSAFE_HOMES or h.count("/") < 2:
+        return False
+    if any(os.path.normpath(o.pw_dir or "/") == h for o in all_users if o.pw_name != pw.pw_name):
+        return False
+    try:
+        st = os.lstat(h)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == pw.pw_uid
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    st.setdefault("locked", {})
+    return st
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE_FILE), mode=0o700, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def collect():
+    users, groups = pwd.getpwall(), grp.getgrall()
+    shadow = read_shadow()
+    today = today_days()
+    sup = collections.defaultdict(list)
+    for g in groups:
+        for m in g.gr_mem:
+            sup[m].append(g.gr_name)
+    gid_name = {g.gr_gid: g.gr_name for g in groups}
+    agroup = admin_group()
+    rules, rule_groups = sudoers()
+    admin_groups = set(rule_groups) | ({agroup} if agroup else set())
+    online, procs, last = online_sessions(), proc_counts(), last_logins(users)
+    locked_by_us = load_state()["locked"]
+    shells, nologin = login_shells()
+    out = []
+    for pw in users:
+        n = pw.pw_name
+        sp = shadow.get(n) if shadow is not None else None
+        pstate = pw_state(sp[1] if sp else (None if pw.pw_passwd in ("x", "*") or shadow is None else pw.pw_passwd))
+        lastchg, pmax, expire = (num(sp[2]), num(sp[4]), num(sp[7])) if sp else (None, None, None)
+        primary = gid_name.get(pw.pw_gid, str(pw.pw_gid))
+        mine = sorted(sup.get(n, []))
+        via = [f"group {g}" for g in mine + [primary] if g in admin_groups] + [f"rule in {r['file']}" for r in rules.get(n, [])]
+        person = is_person(pw.pw_uid)
+        locked = pstate == "locked" or expire in (0, 1) or n in locked_by_us
+        editable, why = True, ""
+        if CFG["readonly"]:
+            editable, why = False, CFG["readonly_reason"]
+        elif pw.pw_uid == 0:
+            editable, why = False, "root can't be changed here."
+        elif not person and not CFG["allow_system"]:
+            editable, why = False, (f"System account (UID {pw.pw_uid}), used by software rather than a person: view only. "
+                                    "Start usermgr with --allow-system to change it.")
+        lt = last.get(n) if last is not None else None
+        out.append({
+            "name": n, "uid": pw.pw_uid, "gid": pw.pw_gid, "group": primary, "groups": mine,
+            "fullname": pw.pw_gecos.split(",")[0], "home": pw.pw_dir, "shell": pw.pw_shell,
+            "person": person, "can_login": can_log_in(pw.pw_shell),
+            "password": pstate,
+            "pw_changed": day_str(lastchg) if lastchg else None,
+            "must_change": lastchg == 0,
+            "pw_expires": day_str(lastchg + pmax) if lastchg and pmax and pmax < 99999 else None,
+            "expires": day_str(expire) if expire not in (None, 0, 1) else None,
+            "expires_set": locked_by_us.get(n) if n in locked_by_us else (day_str(expire) if expire not in (None, 0, 1) else ""),
+            "expired": expire is not None and expire > 1 and expire <= today,
+            "locked": locked,
+            "admin": bool(via), "admin_via": via,
+            "online": online.get(n, []), "procs": procs.get(pw.pw_uid, 0),
+            "last": {"time": lt[0], "from": lt[1]} if lt else None,
+            "keys": read_keys(pw) if person or pw.pw_uid == 0 else [],
+            "home_exists": os.path.isdir(pw.pw_dir),
+            "home_safe": home_safe(pw, users),
+            "editable": editable, "why_readonly": why,
+        })
+    out.sort(key=lambda u: (not u["person"], u["uid"] if not u["person"] else 0, u["name"]))
+    gl = []
+    user_gid = {pw.pw_name: pw.pw_gid for pw in users}
+    for g in groups:
+        gl.append({"name": g.gr_name, "gid": g.gr_gid, "members": sorted(g.gr_mem),
+                   "primary_of": sorted(pw.pw_name for pw in users if pw.pw_gid == g.gr_gid),
+                   "system": is_system_gid(g.gr_gid), "admin": g.gr_name in admin_groups,
+                   "notable": g.gr_name in NOTABLE_GROUPS,
+                   "private": user_gid.get(g.gr_name) == g.gr_gid})
+    gl.sort(key=lambda g: (g["system"] and not g["admin"] and not g["notable"], g["name"]))
+    return {
+        "host": socket.gethostname(), "readonly": CFG["readonly"], "readonly_reason": CFG["readonly_reason"],
+        "root": os.geteuid() == 0, "operator": CFG["operator"], "admin_group": agroup,
+        "shells": shells, "nologin": nologin, "default_shell": "/bin/bash" if "/bin/bash" in shells else (shells or ["/bin/sh"])[0],
+        "lastlog_known": last is not None, "shadow_readable": shadow is not None,
+        "backup_dir": BACKUP_DIR, "uid_min": DEFS["UID_MIN"], "now": int(time.time()),
+        "users": out, "groups": gl, "sudo_rules": rules,
+    }
+
+
+# ----------------------------------------------------------------------------- health check
+
+LEVELS = {"ok": -1, "critical": 0, "warning": 1, "info": 2}
+
+
+def health(d=None):
+    d = d or collect()
+    f = []
+
+    def add(level, title, detail="", user=None):
+        f.append({"level": level, "title": title, "detail": detail, "user": user})
+
+    users = d["users"]
+    by_name = {u["name"]: u for u in users}
+    now = d["now"]
+    if not d["shadow_readable"]:
+        add("info", "Run as root to see everything", "Without root, password and lock status can't be read.")
+    for u in users:
+        if u["uid"] == 0 and u["name"] != "root":
+            add("critical", f"{u['name']} has full root powers (UID 0)",
+                "Any account with UID 0 is root. Unless you made it on purpose, this is a sign of a break-in.", u["name"])
+        if u["password"] == "empty" and u["can_login"]:
+            add("critical", f"{u['name']} can log in without a password",
+                "Its password is empty. Set a password or lock the account.", u["name"])
+        if not u["person"] and u["uid"] != 0 and u["password"] == "set" and u["can_login"]:
+            add("warning", f"System account {u['name']} has a password and a login shell",
+                "Accounts used by software shouldn't be able to log in. Lock it unless someone really uses it.", u["name"])
+    for uid, names in collections.Counter(u["uid"] for u in users).items():
+        if names > 1:
+            same = [u["name"] for u in users if u["uid"] == uid]
+            add("warning", f"Several accounts share UID {uid}: {', '.join(same)}",
+                "They are the same user to the system and can read each other's files.")
+    for u in users:
+        if not u["person"]:
+            continue
+        n = u["name"]
+        if not u["locked"] and u["can_login"] and d["lastlog_known"] and not u["online"] and not u["must_change"]:
+            if u["last"] is None:
+                add("info", f"{n} has never logged in", "If this account isn't needed, lock or delete it.", n)
+            elif now - u["last"]["time"] > 90 * 86400:
+                days = (now - u["last"]["time"]) // 86400
+                add("warning", f"{n} hasn't logged in for {days} days",
+                    "Forgotten accounts are a common way in. Consider locking it: nothing is lost.", n)
+        if (u["expired"] or u["locked"]) and u["procs"]:
+            add("warning", f"{n} is locked or expired but still has {u['procs']} programs running",
+                "Locking stops new logins only. Stop their programs from their page if needed.", n)
+        if u["admin"] and u["password"] in ("none", "locked") and not any("NOPASSWD" in r["rule"] for r in d["sudo_rules"].get(n, [])):
+            add("info", f"{n} is an admin but has no usable password",
+                "sudo asks for their password, so they can't actually use their admin rights.", n)
+        if not u["home_exists"]:
+            if u["can_login"]:
+                add("warning", f"{n}'s home folder {u['home']} is missing", "They'll get errors when logging in.", n)
+            continue
+        try:
+            st = os.lstat(u["home"])
+        except OSError:
+            continue
+        if st.st_uid != u["uid"]:
+            owner = next((x["name"] for x in users if x["uid"] == st.st_uid), str(st.st_uid))
+            add("warning", f"{n}'s home folder belongs to {owner}", f"{u['home']} should be owned by {n}.", n)
+        if st.st_mode & 0o002:
+            add("critical", f"Anyone can write to {n}'s home folder",
+                f"Other users could plant files there, like SSH keys. Fix: chmod o-w {u['home']}", n)
+        for p in (os.path.join(u["home"], ".ssh"), os.path.join(u["home"], ".ssh", "authorized_keys")):
+            try:
+                ps = os.lstat(p)
+            except OSError:
+                continue
+            if ps.st_mode & 0o022 and not stat.S_ISLNK(ps.st_mode):
+                add("warning", f"{n}'s SSH keys can be changed by other users",
+                    f"{p} is writable by others, so the SSH server will ignore their keys. Fix: chmod go-w {p}", n)
+                break
+    due = [u["name"] for u in users if u["person"] and u["must_change"] and not u["locked"]]
+    if due:
+        add("info", f"{len(due)} account(s) must choose a new password at their next login", ", ".join(due))
+    admins = [u["name"] for u in users if u["admin"] and u["uid"] != 0]
+    add("info", f"{len(admins)} account(s) have admin (sudo) rights", ", ".join(admins) or "none")
+    for name, rs in d["sudo_rules"].items():
+        if name not in by_name and not name.startswith(("+", "#", "%")) and NEW_NAME.match(name):
+            add("warning", f"A sudo rule names {name}, who doesn't exist",
+                f"Anyone who later creates an account called {name} gets admin rights. Remove it from {rs[0]['file']} with visudo.")
+        elif name in by_name and any(r["nopasswd"] and "ALL" in r["rule"] for r in rs):
+            add("info", f"{name} can use sudo without typing a password", rs[0]["file"], name)
+    for g in d["groups"]:
+        ghosts = [m for m in g["members"] if m not in by_name]
+        if ghosts:
+            add("warning", f"Group {g['name']} lists people who don't exist: {', '.join(ghosts)}",
+                "A new account with one of these names would silently join the group. Remove them on the Groups tab.")
+    homes = {os.path.normpath(u["home"]) for u in users}
+    uids = {u["uid"] for u in users}
+    try:
+        for e in os.scandir("/home"):
+            if e.name == "lost+found" or not e.is_dir(follow_symlinks=False) or os.path.normpath(e.path) in homes:
+                continue
+            if e.stat(follow_symlinks=False).st_uid not in uids:
+                add("warning", f"Leftover home folder {e.path}",
+                    "Its owner no longer exists. If a new account gets the same UID, it gets these files. Archive or delete it.")
+    except OSError:
+        pass
+    if not any(x["level"] in ("critical", "warning") for x in f):
+        add("ok", "No problems found", "")
+    f.sort(key=lambda x: LEVELS[x["level"]])
+    return f
+
+
+# ----------------------------------------------------------------------------- changing the system
+
+def sh(args, stdin=None, ok=(0,)):
+    try:
+        r = subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=3600)
+    except FileNotFoundError:
+        raise Fail(f"{args[0]} is not installed on this system")
+    except subprocess.TimeoutExpired:
+        raise Fail(f"{args[0]} took too long")
+    if r.returncode not in ok:
+        msg = [m for m in (r.stderr or r.stdout).strip().splitlines() if m.strip()]
+        raise Fail(f"{args[0]}: {msg[-1] if msg else 'failed with code %d' % r.returncode}")
+    return r
+
+
+def as_user(pw, fn):
+    """Run fn() in a child process as the user, so symlink tricks in their home folder can't fool root."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        code = 1
+        try:
+            os.setgroups([])
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+            os.umask(0o077)
+            fn()
+            code = 0
+        except BaseException as e:
+            try:
+                os.write(w, str(e).encode()[:500])
+            except BaseException:
+                pass
+        finally:
+            os._exit(code)
+    os.close(w)
+    msg = b""
+    while True:
+        chunk = os.read(r, 4096)
+        if not chunk:
+            break
+        msg += chunk
+    os.close(r)
+    _, st = os.waitpid(pid, 0)
+    if not (os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0):
+        raise Fail(msg.decode(errors="replace") or "failed")
+
+
+def gen_password():
+    abc = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    while True:
+        p = "-".join("".join(secrets.choice(abc) for _ in range(4)) for _ in range(3))
+        if re.search(r"\d", p) and re.search(r"[A-Z]", p) and re.search(r"[a-z]", p):
+            return p
+
+
+def check_password(p):
+    if not isinstance(p, str) or len(p) < 8:
+        raise Fail("Passwords need at least 8 characters.")
+    if len(p) > 200 or any(ch in p for ch in "\n\r\0"):
+        raise Fail("That password has characters that can't be used.")
+    return p
+
+
+def check_gecos(s):
+    s = (s or "").strip()
+    if len(s) > 100 or any(ch in s for ch in ":,\n\r\0"):
+        raise Fail("Full names can't contain : or , and must be under 100 characters.")
+    return s
+
+
+def check_shell(s):
+    shells, nologin = login_shells()
+    if s in shells or s == nologin or s in NOLOGIN and os.path.exists(s):
+        return s
+    raise Fail(f"{s} isn't a login shell listed in /etc/shells")
+
+
+def check_date(s):
+    s = (s or "").strip()
+    if not s:
+        return ""
+    try:
+        if not DATE.match(s):
+            raise ValueError
+        datetime.date.fromisoformat(s)
+    except ValueError:
+        raise Fail("Dates look like 2027-06-30")
+    return s
+
+
+def check_groups(names):
+    if isinstance(names, str):
+        names = re.split(r"[\s,;]+", names)
+    out = []
+    for g in names or []:
+        g = (g or "").strip()
+        if not g:
+            continue
+        try:
+            grp.getgrnam(g)
+        except KeyError:
+            raise Fail(f"There is no group called {g!r}. Create it on the Groups tab first.")
+        if g not in out:
+            out.append(g)
+    return out
+
+
+def parse_keys_input(text):
+    lines = []
+    for i, line in enumerate((text or "").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "PRIVATE KEY" in line:
+            raise Fail("That is a PRIVATE key: never share it. Paste the public key (the .pub file) instead.")
+        if len(line) > 16384 or "\0" in line or not parse_key(line):
+            raise Fail(f"Line {i} isn't an SSH public key. It should look like: ssh-ed25519 AAAAC3Nz… name@laptop")
+        lines.append(line)
+    return lines
+
+
+def target(a):
+    name = a.get("name")
+    try:
+        pw = pwd.getpwnam(str(name))
+    except KeyError:
+        raise Fail(f"There is no user called {name!r}")
+    if pw.pw_uid == 0:
+        raise Fail("root can't be changed here.")
+    if not is_person(pw.pw_uid) and not CFG["allow_system"]:
+        raise Fail(f"{name} is a system account (UID {pw.pw_uid}). Start usermgr with --allow-system to change it.")
+    return pw
+
+
+def not_me(pw, what):
+    if CFG["operator"] and pw.pw_name == CFG["operator"]:
+        raise Fail(f"You started usermgr as {pw.pw_name}, so you can't {what} your own account here "
+                   "(you could lock yourself out).")
+
+
+def shadow_of(name):
+    sp = (read_shadow() or {}).get(name)
+    return sp
+
+
+def write_keys(pw, lines):
+    try:
+        st = os.lstat(pw.pw_dir)
+    except OSError:
+        raise Fail(f"{pw.pw_name}'s home folder {pw.pw_dir} doesn't exist")
+    if st.st_uid != pw.pw_uid:
+        raise Fail(f"{pw.pw_dir} isn't owned by {pw.pw_name}, so keys can't be stored there safely")
+
+    def work():
+        d = os.path.join(pw.pw_dir, ".ssh")
+        if not os.path.isdir(d):
+            os.mkdir(d, 0o700)
+        tmp = os.path.join(d, ".authorized_keys.usermgr")
+        with open(tmp, "w") as f:
+            f.write("".join(line + "\n" for line in lines))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, os.path.join(d, "authorized_keys"))
+    as_user(pw, work)
+
+
+def kill_user(name):
+    sh(["pkill", "-TERM", "-u", name], ok=(0, 1))
+    uid = pwd.getpwnam(name).pw_uid
+    for _ in range(30):
+        if not proc_counts().get(uid):
+            return
+        time.sleep(0.1)
+    sh(["pkill", "-KILL", "-u", name], ok=(0, 1))
+    time.sleep(0.3)
+
+
+def op_create(a):
+    name = str(a.get("name") or "").strip()
+    if not NEW_NAME.match(name):
+        raise Fail("Usernames use lowercase letters, digits, - and _, start with a letter, and are at most 32 characters.")
+    for lookup, what in ((pwd.getpwnam, "user"), (grp.getgrnam, "group")):
+        try:
+            lookup(name)
+            raise Fail(f"A {what} called {name} already exists.")
+        except KeyError:
+            pass
+    fullname = check_gecos(a.get("fullname"))
+    shells, _ = login_shells()
+    shell = check_shell(a.get("shell") or ("/bin/bash" if "/bin/bash" in shells else shells[0]))
+    groups = check_groups(a.get("groups"))
+    if a.get("admin"):
+        ag = admin_group()
+        if not ag:
+            raise Fail("This system has no sudo or wheel group.")
+        groups.append(ag)
+    expires = check_date(a.get("expires"))
+    keys = parse_keys_input(a.get("ssh_keys"))
+    mode = a.get("password_mode") or "generate"
+    password = check_password(a.get("password")) if mode == "set" else gen_password() if mode == "generate" else None
+    if mode == "none" and not keys:
+        raise Fail("Without a password they need an SSH key to log in: paste one, or choose a password.")
+    args = ["useradd", "-m", "-s", shell, "-c", fullname]
+    if groups:
+        args += ["-G", ",".join(dict.fromkeys(groups))]
+    if expires:
+        args += ["-e", expires]
+    sh(args + [name])
+    try:
+        if password:
+            sh(["chpasswd"], stdin=f"{name}:{password}\n")
+            if a.get("must_change", True):
+                sh(["chage", "-d", "0", name])
+        else:
+            sh(["usermod", "-p", "*", name])  # no password, but not "locked": SSH keys work
+        if keys:
+            write_keys(pwd.getpwnam(name), keys)
+    except Fail as e:
+        raise Fail(f"{name} was created, but: {e}")
+    return {"message": f"Created {name}", "password": password, "generated": mode == "generate"}
+
+
+def op_bulk(a):
+    rows = []
+    lines = [x for x in str(a.get("lines") or "").splitlines() if x.strip() and not x.strip().startswith("#")]
+    if len(lines) > 1000:
+        raise Fail("At most 1000 people at a time.")
+    common = check_groups(a.get("groups"))
+    for line in lines:
+        parts = [p.strip() for p in re.split(r"[,\t]", line)]
+        name = parts[0].lower()
+        row = {"name": name, "fullname": parts[1] if len(parts) > 1 else "", "password": None, "ok": False, "message": ""}
+        try:
+            extra = check_groups(" ".join(parts[2:])) if len(parts) > 2 else []
+            r = op_create({"name": name, "fullname": row["fullname"], "groups": common + extra, "admin": a.get("admin"),
+                           "expires": a.get("expires"), "shell": a.get("shell"), "must_change": a.get("must_change", True),
+                           "password_mode": "generate"})
+            row.update(ok=True, password=r["password"], message="created")
+        except Fail as e:
+            row["message"] = str(e)
+        rows.append(row)
+    made = sum(r["ok"] for r in rows)
+    return {"message": f"Created {made} of {len(rows)}", "rows": rows, "target": f"{made} users"}
+
+
+def op_update(a):
+    pw = target(a)
+    args = ["usermod"]
+    st = load_state()
+    if "fullname" in a:
+        parts = pw.pw_gecos.split(",")
+        parts[0] = check_gecos(a["fullname"])
+        args += ["-c", ",".join(parts)]
+    if "shell" in a and a["shell"] != pw.pw_shell:
+        args += ["-s", check_shell(a["shell"])]
+    if "expires" in a:
+        e = check_date(a["expires"])
+        if pw.pw_name in st["locked"]:
+            st["locked"][pw.pw_name] = e  # applied when unlocked
+            save_state(st)
+        else:
+            args += ["-e", e]
+    if "groups" in a:
+        gl = check_groups(a["groups"])
+        ag = admin_group()
+        if ag and CFG["operator"] == pw.pw_name and ag not in gl:
+            raise Fail("That would remove your own admin rights.")
+        args += ["-G", ",".join(gl)]
+    if len(args) > 1:
+        sh(args + [pw.pw_name])
+    return {"message": f"Saved {pw.pw_name}"}
+
+
+def op_admin(a):
+    pw = target(a)
+    ag = admin_group()
+    if not ag:
+        raise Fail("This system has no sudo or wheel group.")
+    if a.get("on"):
+        sh(["gpasswd", "-a", pw.pw_name, ag])
+        return {"message": f"{pw.pw_name} is now an admin (member of {ag})"}
+    not_me(pw, "remove admin rights from")
+    _, rule_groups = sudoers()
+    for g in set(rule_groups) | {ag}:
+        try:
+            if pw.pw_name in grp.getgrnam(g).gr_mem:
+                sh(["gpasswd", "-d", pw.pw_name, g])
+        except KeyError:
+            pass
+    msg = f"{pw.pw_name} is no longer an admin"
+    rules, _ = sudoers()
+    if pw.pw_name in rules:
+        msg += f", except: a rule in {rules[pw.pw_name][0]['file']} still gives rights. Edit it with visudo."
+    try:
+        if grp.getgrgid(pw.pw_gid).gr_name in set(rule_groups) | {ag}:
+            msg += " (their primary group still gives admin rights)"
+    except KeyError:
+        pass
+    return {"message": msg}
+
+
+def op_password(a):
+    pw = target(a)
+    mode = "set" if a.get("password") else "generate"
+    password = check_password(a["password"]) if mode == "set" else gen_password()
+    sh(["chpasswd"], stdin=f"{pw.pw_name}:{password}\n")
+    if a.get("must_change", True):
+        sh(["chage", "-d", "0", pw.pw_name])
+    msg = f"New password set for {pw.pw_name}"
+    if pw.pw_name in load_state()["locked"]:
+        msg += " (the account is still locked)"
+    return {"message": msg, "password": password if mode == "generate" else None, "generated": mode == "generate"}
+
+
+def op_lock(a):
+    pw = target(a)
+    not_me(pw, "lock")
+    n = pw.pw_name
+    sp = shadow_of(n)
+    st = load_state()
+    if n not in st["locked"]:
+        exp = num(sp[7]) if sp else None
+        st["locked"][n] = day_str(exp) if exp not in (None, 0, 1) else ""
+    if sp and pw_state(sp[1]) == "set":
+        sh(["usermod", "-L", n])
+    sh(["usermod", "-e", "1", n])  # expired account: no login at all, SSH keys included
+    save_state(st)
+    msg = f"Locked {n}: they can't log in any more (password or SSH key)"
+    if a.get("kill"):
+        kill_user(n)
+        msg += ", and their programs were stopped"
+    return {"message": msg}
+
+
+def op_unlock(a):
+    pw = target(a)
+    n = pw.pw_name
+    sp = shadow_of(n)
+    st = load_state()
+    if sp and pw_state(sp[1]) == "locked":
+        sh(["usermod", "-U", n])
+    prev = st["locked"].pop(n, "")
+    sh(["usermod", "-e", prev or "", n])
+    save_state(st)
+    msg = f"Unlocked {n}"
+    if prev and prev <= datetime.date.today().isoformat():
+        msg += f", but the account's expiry date ({prev}) has passed: change it to let them log in"
+    return {"message": msg}
+
+
+def op_keys(a):
+    pw = target(a)
+    try:
+        lines = read_nofollow(key_file(pw)).splitlines()
+    except FileNotFoundError:
+        lines = []
+    except OSError as e:
+        raise Fail(f"Can't read {key_file(pw)}: {e.strerror}")
+    if a.get("add"):
+        have = {k["fingerprint"] for k in map(parse_key, lines) if k}
+        new = [x for x in parse_keys_input(a["add"]) if parse_key(x)["fingerprint"] not in have]
+        if not new:
+            raise Fail("That key is already there.")
+        lines += new
+        msg = f"Added {len(new)} key(s) for {pw.pw_name}"
+    elif a.get("remove"):
+        before = len(lines)
+        lines = [x for x in lines if not ((k := parse_key(x)) and k["fingerprint"] == a["remove"])]
+        if len(lines) == before:
+            raise Fail("That key wasn't found.")
+        msg = f"Removed a key from {pw.pw_name}"
+    else:
+        raise Fail("Nothing to do")
+    write_keys(pw, lines)
+    return {"message": msg}
+
+
+def op_kill(a):
+    pw = target(a)
+    not_me(pw, "stop the programs of")
+    n = proc_counts().get(pw.pw_uid, 0)
+    kill_user(pw.pw_name)
+    return {"message": f"Stopped {n} program(s) of {pw.pw_name}"}
+
+
+def archive_home(pw):
+    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+    out = os.path.join(BACKUP_DIR, f"{pw.pw_name}-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz")
+    os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    parent, base = os.path.split(os.path.normpath(pw.pw_dir))
+    try:
+        sh(["tar", "-czf", out, "--one-file-system", "-C", parent, base], ok=(0, 1))  # 1 = a file changed while reading
+    except Fail:
+        os.unlink(out)
+        raise
+    return out
+
+
+def op_delete(a):
+    pw = target(a)
+    not_me(pw, "delete")
+    n = pw.pw_name
+    if a.get("confirm") != n:
+        raise Fail(f"Type {n} to confirm.")
+    procs = proc_counts().get(pw.pw_uid, 0)
+    if procs:
+        if not a.get("kill"):
+            raise Fail(f"{n} has {procs} programs running. Tick 'stop their programs', or lock the account instead.")
+        kill_user(n)
+    remove_home = bool(a.get("remove_home"))
+    if remove_home and not home_safe(pw, pwd.getpwall()):
+        raise Fail(f"{pw.pw_dir} is shared, missing, or not owned by {n}, so it won't be deleted. Untick 'delete home folder'.")
+    msg = f"Deleted {n}"
+    if a.get("archive") and os.path.isdir(pw.pw_dir):
+        msg += f"; home folder saved to {archive_home(pw)}"
+    sh(["userdel"] + (["-r"] if remove_home else []) + [n], ok=(0, 12))
+    if not remove_home and os.path.isdir(pw.pw_dir):
+        msg += f"; home folder {pw.pw_dir} was kept"
+    st = load_state()
+    if st["locked"].pop(n, None) is not None:
+        save_state(st)
+    rules, _ = sudoers()
+    if n in rules:
+        msg += f". Note: {rules[n][0]['file']} still has a sudo rule for {n}: remove it with visudo"
+    return {"message": msg}
+
+
+def op_group_create(a):
+    name = str(a.get("group") or "").strip()
+    if not NEW_NAME.match(name):
+        raise Fail("Group names use lowercase letters, digits, - and _, and start with a letter.")
+    sh(["groupadd", name])
+    members = [m for m in a.get("members") or [] if m]
+    for m in members:
+        sh(["gpasswd", "-a", target({"name": m}).pw_name, name])
+    return {"message": f"Created group {name}"}
+
+
+def group_target(a):
+    name = str(a.get("group") or "")
+    try:
+        return grp.getgrnam(name)
+    except KeyError:
+        raise Fail(f"There is no group called {name!r}")
+
+
+def op_group_delete(a):
+    g = group_target(a)
+    if is_system_gid(g.gr_gid) and not CFG["allow_system"]:
+        raise Fail(f"{g.gr_name} is a system group. Start usermgr with --allow-system to delete it.")
+    if g.gr_name == admin_group():
+        raise Fail("That's the admin group: it can't be deleted.")
+    users = [p.pw_name for p in pwd.getpwall() if p.pw_gid == g.gr_gid]
+    if users:
+        raise Fail(f"{g.gr_name} is the main group of {', '.join(users)}, so it can't be deleted.")
+    sh(["groupdel", g.gr_name])
+    return {"message": f"Deleted group {g.gr_name}"}
+
+
+def op_group_member(a):
+    g = group_target(a)
+    user = str(a.get("name") or "")
+    if a.get("add"):
+        pw = target(a)
+        if g.gr_gid == 0:
+            raise Fail("Nobody should be added to the root group.")
+        sh(["gpasswd", "-a", pw.pw_name, g.gr_name])
+        return {"message": f"Added {pw.pw_name} to {g.gr_name}"}
+    if user not in g.gr_mem:
+        raise Fail(f"{user} isn't listed in {g.gr_name}")
+    try:
+        pw = pwd.getpwnam(user)
+        if g.gr_name == admin_group():
+            not_me(pw, "remove admin rights from")
+        if not is_person(pw.pw_uid) and not CFG["allow_system"]:
+            raise Fail(f"{user} is a system account. Start usermgr with --allow-system to change it.")
+    except KeyError:
+        pass  # a name of someone who no longer exists: always fine to remove
+    sh(["gpasswd", "-d", user, g.gr_name])
+    return {"message": f"Removed {user} from {g.gr_name}"}
+
+
+OPS = {"create": op_create, "bulk": op_bulk, "update": op_update, "admin": op_admin, "password": op_password,
+       "lock": op_lock, "unlock": op_unlock, "keys": op_keys, "kill": op_kill, "delete": op_delete,
+       "group_create": op_group_create, "group_delete": op_group_delete, "group_member": op_group_member}
+
+
+def audit(op, a, ok, msg, client):
+    rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "by": CFG["operator"] or pwd.getpwuid(os.geteuid()).pw_name,
+           "from": client, "op": op, "target": a.get("target") or a.get("name") or a.get("group") or "",
+           "group": a.get("group") or "", "ok": ok, "message": str(msg)[:400]}
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        fd = os.open(LOG_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+    mark = c("✓", 32) if ok else c("✗", 31)
+    print(f"{rec['time']}  {mark} {op} {rec['target']}: {rec['message']}", flush=True)
+
+
+def history(limit=300):
+    try:
+        with open(LOG_FILE, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 512 * 1024))
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in reversed(lines):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+        if len(out) >= limit:
+            break
+    return out
+
+
+def run_op(a, client):
+    op = a.get("op")
+    fn = OPS.get(op)
+    if not fn:
+        raise Fail(f"Unknown action {op!r}")
+    with LOCK:
+        try:
+            res = fn(a)
+        except Fail as e:
+            audit(op, a, False, e, client)
+            raise
+        except Exception as e:  # unexpected: report it rather than hang the page
+            audit(op, a, False, repr(e), client)
+            raise Fail(f"Unexpected error: {e}")
+        audit(op, dict(a, target=res.get("target") or a.get("name") or a.get("group")), True, res.get("message", ""), client)
+        return res
+
+
+# ----------------------------------------------------------------------------- web server
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "usermgr"
+    sys_version = ""
+    token = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send(self, code, body, ctype="application/json; charset=utf-8"):
+        if not isinstance(body, bytes):
+            body = (json.dumps(body) if ctype.startswith("application/json") else body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                         "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def host_ok(self):
+        if not CFG["loopback"]:
+            return True
+        h = (self.headers.get("Host") or "").lower()
+        h = h[1:h.find("]")] if h.startswith("[") else h.rsplit(":", 1)[0]
+        return h in ("127.0.0.1", "localhost", "::1", CFG["host"])
+
+    def authed(self):
+        if hmac.compare_digest((self.headers.get("Authorization") or "").encode(), ("Bearer " + self.token).encode()):
+            return True
+        time.sleep(0.5)
+        self.send(401, {"error": "Not signed in"})
+        return False
+
+    def do_GET(self):
+        if not self.host_ok():
+            return self.send(403, {"error": "Wrong host name"})
+        u = urlparse(self.path)
+        if u.path == "/":
+            return self.send(200, PAGE, "text/html; charset=utf-8")
+        if u.path == "/app.js":
+            return self.send(200, JS, "text/javascript; charset=utf-8")
+        if u.path == "/app.css":
+            return self.send(200, CSS, "text/css; charset=utf-8")
+        if u.path == "/favicon.ico":
+            return self.send(204, b"", "image/x-icon")
+        if not u.path.startswith("/api/"):
+            return self.send(404, {"error": "Not found"})
+        if not self.authed():
+            return
+        try:
+            if u.path == "/api/state":
+                return self.send(200, collect())
+            if u.path == "/api/checks":
+                return self.send(200, {"findings": health()})
+            if u.path == "/api/history":
+                return self.send(200, {"entries": history(), "file": LOG_FILE})
+            if u.path == "/api/size":
+                name = (parse_qs(u.query).get("name") or [""])[0]
+                try:
+                    home = pwd.getpwnam(name).pw_dir
+                except KeyError:
+                    raise Fail("No such user")
+                if not os.path.isdir(home):
+                    return self.send(200, {"bytes": None})
+                r = sh(["du", "-sbx", home], ok=(0, 1))
+                return self.send(200, {"bytes": num((r.stdout.split() or [None])[0])})
+        except Fail as e:
+            return self.send(400, {"error": str(e)})
+        return self.send(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if not self.host_ok():
+            return self.send(403, {"error": "Wrong host name"})
+        if urlparse(self.path).path != "/api/op":
+            return self.send(404, {"error": "Not found"})
+        if not self.authed():
+            return
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return self.send(415, {"error": "Send JSON"})
+        n = num(self.headers.get("Content-Length")) or 0
+        if n > 2 * 1024 * 1024:
+            return self.send(413, {"error": "Too much data"})
+        try:
+            a = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(a, dict):
+                raise ValueError
+        except ValueError:
+            return self.send(400, {"error": "Bad JSON"})
+        if CFG["readonly"]:
+            return self.send(403, {"error": CFG["readonly_reason"]})
+        try:
+            return self.send(200, dict(run_op(a, self.client_address[0]), ok=True))
+        except Fail as e:
+            return self.send(400, {"error": str(e)})
+
+
+def serve(args):
+    loopback = args.host in ("127.0.0.1", "localhost", "::1") or args.host.startswith("127.")
+    if not loopback and not args.cert and not args.allow_http:
+        sys.exit("Refusing to serve the admin page over plain HTTP on a network address: passwords would cross the network\n"
+                 "unencrypted. Instead, keep the default (127.0.0.1) and use an SSH tunnel from your computer:\n"
+                 f"  ssh -L {args.port or 8787}:127.0.0.1:{args.port or 8787} you@this-server\n"
+                 "or give --cert/--key for HTTPS, or --allow-http if this network is trusted.")
+    CFG.update(loopback=loopback, host=args.host, allow_system=args.allow_system,
+               operator=os.environ.get("SUDO_USER") or None)
+    if os.geteuid() != 0:
+        CFG.update(readonly=True, readonly_reason="Started without root, so this page is view only. "
+                                                  "To make changes, start it with: sudo usermgr")
+    elif args.read_only:
+        CFG.update(readonly=True, readonly_reason="Started with --read-only, so this page is view only.")
+    token = None
+    if args.token_file:
+        try:
+            with open(args.token_file) as f:
+                token = f.read().strip() or None
+        except OSError:
+            pass
+        if not token:
+            token = secrets.token_urlsafe(24)
+            fd = os.open(args.token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(token + "\n")
+    Handler.token = token or secrets.token_urlsafe(24)
+
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+        address_family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
+
+    try:
+        httpd = Server((args.host, args.port), Handler)
+    except OSError as e:
+        sys.exit(f"Can't listen on {args.host}:{args.port}: {e.strerror}. "
+                 f"Try another port with --port, or see what's using it: portwho {args.port}")
+    scheme = "http"
+    if args.cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(args.cert, args.key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
+    port = httpd.server_address[1]
+    shown = "127.0.0.1" if args.host == "localhost" else (f"[{args.host}]" if ":" in args.host else args.host)
+    if args.host in ("0.0.0.0", "::"):
+        shown = socket.gethostname()
+    url = f"{scheme}://{shown}:{port}/#t={Handler.token}"
+    print(c("usermgr", 1) + f" is running{' (view only)' if CFG['readonly'] else ''}. Open this link (it contains the key, keep it private):\n")
+    print("  " + c(url, 36) + "\n")
+    if loopback:
+        print(f"On another computer? Make a tunnel first, then open the same link there:\n"
+              f"  ssh -L {port}:127.0.0.1:{port} {os.environ.get('SUDO_USER') or 'you'}@{socket.gethostname()}\n")
+    print(f"Changes are logged to {LOG_FILE}. Press Ctrl+C to stop.\n", flush=True)
+    if args.open:
+        import webbrowser
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    if args.port_file:
+        with open(args.port_file, "w") as f:
+            f.write(str(port))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+# ----------------------------------------------------------------------------- command line
+
+def ago(t, now):
+    s = now - t
+    for unit, n in (("year", 365 * 86400), ("month", 30 * 86400), ("day", 86400), ("hour", 3600), ("minute", 60)):
+        if s >= n:
+            return f"{s // n} {unit}{'s' if s // n > 1 else ''} ago"
+    return "just now"
+
+
+def cmd_list(args):
+    d = collect()
+    users = [u for u in d["users"] if args.all or u["person"]]
+    if args.json:
+        print(json.dumps(users, indent=2))
+        return
+    rows = [("USER", "UID", "ADMIN", "STATUS", "LAST LOGIN", "GROUPS")]
+    for u in users:
+        status = ", ".join(x for x in (
+            "online" if u["online"] else "", "locked" if u["locked"] else "", "expired" if u["expired"] else "",
+            "NO PASSWORD" if u["password"] == "empty" else "", "key only" if u["password"] == "none" and u["person"] else "",
+            f"until {u['expires']}" if u["expires"] and not u["expired"] else "") if x) or "-"
+        last = ago(u["last"]["time"], d["now"]) if u["last"] else ("never" if d["lastlog_known"] else "?")
+        rows.append((u["name"], str(u["uid"]), "yes" if u["admin"] else "", status, last, ",".join(u["groups"]) or "-"))
+    w = [max(len(r[i]) for r in rows) for i in range(5)]
+    for i, r in enumerate(rows):
+        line = "  ".join(r[j].ljust(w[j]) if j != 1 else r[j].rjust(w[j]) for j in range(5)) + "  " + r[5]
+        print(c(line, 1) if i == 0 else line)
+    if not args.all:
+        print(c(f"\n{len(users)} people. System accounts hidden: --all to show them.", 2))
+
+
+def cmd_check(args):
+    f = health()
+    if args.json:
+        print(json.dumps(f, indent=2))
+    else:
+        icon = {"critical": c("✗", 31), "warning": c("!", 33), "info": c("i", 36), "ok": c("✓", 32)}
+        for x in f:
+            print(f"{icon[x['level']]} {x['title']}")
+            if x["detail"]:
+                print(c("    " + x["detail"], 2))
+    return 1 if any(x["level"] in ("critical", "warning") for x in f) else 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
+        argv = ["serve"] + argv
+    p = argparse.ArgumentParser(
+        prog="usermgr", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Manage Linux users and groups from a web page: add people (one or many), reset passwords, "
+                    "admin rights, SSH keys, groups, lock/delete, and a health check.",
+        epilog="""examples:
+  sudo usermgr                    start the web page on 127.0.0.1:8787 and print its link
+  sudo usermgr --port 9000 --open
+  usermgr list                    people on this machine (add --all for system accounts)
+  sudo usermgr check              find risky accounts (exit code 1 if anything needs attention)
+
+from your laptop, tunnel to the server first, then open the printed link:
+  ssh -L 8787:127.0.0.1:8787 you@server""")
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("serve", help="start the web page (the default)")
+    s.add_argument("--port", type=int, default=8787, help="port (default 8787; 0 = any free port)")
+    s.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1: only this machine)")
+    s.add_argument("--open", action="store_true", help="open the page in a browser")
+    s.add_argument("--read-only", action="store_true", help="view only, no changes")
+    s.add_argument("--allow-system", action="store_true", help="also allow changing system accounts (UID < %d)" % DEFS["UID_MIN"])
+    s.add_argument("--token-file", help="keep the access key in this file so the link stays the same across restarts")
+    s.add_argument("--cert", help="TLS certificate (PEM) to serve HTTPS")
+    s.add_argument("--key", help="TLS private key (PEM)")
+    s.add_argument("--allow-http", action="store_true", help="allow plain HTTP on a non-local address (not recommended)")
+    s.add_argument("--port-file", help=argparse.SUPPRESS)
+    ls = sub.add_parser("list", aliases=["ls"], help="list users")
+    ls.add_argument("--all", "-a", action="store_true", help="include system accounts")
+    ls.add_argument("--json", action="store_true")
+    ck = sub.add_parser("check", help="health check: risky or forgotten accounts")
+    ck.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+    if args.cmd in ("list", "ls"):
+        return cmd_list(args)
+    if args.cmd == "check":
+        return cmd_check(args)
+    if args.cert and not args.key:
+        p.error("--cert needs --key")
+    return serve(args)
+
+
+# ----------------------------------------------------------------------------- the page
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Users</title><link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script></head>
+<body><div id="app"><div class="center muted">Loading…</div></div><div id="drawer" hidden></div><div id="modal" hidden></div><div id="toasts"></div></body></html>
+"""
+
+CSS = r"""
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mute:#6b7383;--line:#e3e6eb;--acc:#3b5bdb;--acc2:#e8edff;--bad:#d6336c;--badbg:#ffe8ef;
+--ok:#2b8a3e;--okbg:#e6f6ea;--warn:#b35c00;--warnbg:#fff3e0;--info:#1971c2;--infobg:#e7f1fb;--adm:#7048e8;--admbg:#f0ebff;--r:10px}
+@media (prefers-color-scheme:dark){:root{--bg:#14161b;--card:#1c1f26;--fg:#e6e8ee;--mute:#949bab;--line:#2c313b;--acc:#7c95ff;--acc2:#262d47;
+--bad:#ff6b9a;--badbg:#3a1d29;--ok:#69db7c;--okbg:#18301f;--warn:#ffb057;--warnbg:#36291a;--info:#74b9ff;--infobg:#172a3d;--adm:#b197fc;--admbg:#2a2342}}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","PingFang SC","Microsoft YaHei",sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+button{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer;white-space:nowrap}
+button:hover:not(:disabled){border-color:var(--acc)}button:disabled{opacity:.5;cursor:default}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff}button.danger{color:var(--bad);border-color:var(--bad)}
+button.danger.solid{background:var(--bad);color:#fff}button.ghost{border-color:transparent;background:transparent}
+button.link{border:0;background:none;color:var(--acc);padding:0}
+input,select,textarea{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 10px;width:100%}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--acc2);border-color:var(--acc)}
+input[type=checkbox],input[type=radio]{width:auto;accent-color:var(--acc)}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--bg);padding:1px 5px;border-radius:5px;word-break:break-all}
+.muted{color:var(--mute)}.center{text-align:center;padding:60px 20px}small{display:block;color:var(--mute);font-size:12px;margin-top:3px}
+header.top{display:flex;align-items:center;gap:14px;padding:14px 24px;background:var(--card);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{font-size:17px}.brand b{font-weight:650}.host{font-weight:650;color:var(--acc)}.stats{color:var(--mute);margin-left:auto}
+.badge{font-size:12px;padding:2px 9px;border-radius:99px;font-weight:600}.badge.rw{background:var(--okbg);color:var(--ok)}.badge.ro{background:var(--warnbg);color:var(--warn)}
+.note{background:var(--warnbg);color:var(--warn);padding:9px 14px;border-radius:8px;margin:12px 0}
+nav.tabs{display:flex;gap:4px;padding:0 24px;background:var(--card);border-bottom:1px solid var(--line)}
+nav.tabs button{border:0;border-radius:0;background:none;padding:11px 14px;border-bottom:2px solid transparent;color:var(--mute)}
+nav.tabs button.on{color:var(--fg);border-bottom-color:var(--acc);font-weight:600}
+nav.tabs i{font-style:normal;font-size:11px;background:var(--badbg);color:var(--bad);border-radius:99px;padding:1px 7px;margin-left:5px}
+main{padding:18px 24px 60px;max-width:1400px;margin:0 auto}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:14px}.bar input[type=search]{max-width:190px}.grow{flex:1}
+.chips{display:flex;gap:6px;flex-wrap:wrap}.chip{border-radius:99px;padding:4px 11px;font-size:13px}.chip i{font-style:normal;color:var(--mute);margin-left:3px}
+.chip.on{background:var(--acc2);border-color:var(--acc);color:var(--acc)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r)}.card.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse}th{text-align:left;font-weight:600;color:var(--mute);font-size:12px;text-transform:uppercase;letter-spacing:.04em;padding:10px 14px;border-bottom:1px solid var(--line)}
+td{padding:9px 14px;border-bottom:1px solid var(--line);vertical-align:middle}tr:last-child td{border-bottom:0}
+tbody tr.click{cursor:pointer}tbody tr.click:hover{background:var(--bg)}tr.sel{background:var(--acc2)!important}
+.num{text-align:right;white-space:nowrap}.empty{text-align:center;color:var(--mute);padding:30px}
+.who{display:flex;align-items:center;gap:10px}.who b{display:block}.who small{margin:0}
+.av{flex:none;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:650;font-size:14px;text-transform:uppercase}
+.av.big{width:52px;height:52px;font-size:22px}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:99px;margin:1px 3px 1px 0;white-space:nowrap}
+.pill.ok{background:var(--okbg);color:var(--ok)}.pill.bad{background:var(--badbg);color:var(--bad)}.pill.warn{background:var(--warnbg);color:var(--warn)}
+.pill.info{background:var(--infobg);color:var(--info)}.pill.admin{background:var(--admbg);color:var(--adm)}.pill.muted{background:var(--bg);color:var(--mute)}
+.g{display:inline-block;font-size:12px;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:0 6px;margin:1px 3px 1px 0}
+.gchip{display:inline-flex;align-items:center;gap:4px;background:var(--bg);border:1px solid var(--line);border-radius:99px;padding:2px 4px 2px 10px;margin:2px 4px 2px 0;font-size:13px}
+.gchip.plain{padding-right:10px}.gchip button{border:0;background:none;padding:0 6px;color:var(--mute);line-height:1}.gchip button:hover{color:var(--bad)}
+#drawer .scrim{position:fixed;inset:0;background:rgba(10,12,20,.25);z-index:10}
+#drawer .panel{position:fixed;top:0;right:0;bottom:0;width:min(480px,100vw);background:var(--card);z-index:11;overflow:auto;box-shadow:-8px 0 30px rgba(0,0,0,.12);animation:slide .18s ease-out}
+@keyframes slide{from{transform:translateX(30px);opacity:.4}}
+.phead{display:flex;gap:14px;align-items:flex-start;padding:20px 20px 14px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--card);z-index:1}
+.phead h2{margin:0;font-size:19px}.phead .x{margin-left:auto}
+.panel section{padding:14px 20px;border-bottom:1px solid var(--line)}.panel section:last-child{border-bottom:0}
+.panel h3,.modal h3{margin:0 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute)}
+.panel h3 .count{font-size:11px;background:var(--bg);border-radius:99px;padding:0 7px;margin-left:4px}
+label{display:block;margin-bottom:10px;font-weight:500}label input,label select,label textarea{margin-top:4px;font-weight:400}
+label.check{display:flex;gap:8px;align-items:flex-start;font-weight:400}label.check input{margin-top:3px}
+.row{display:flex;gap:8px;align-items:center}.row.wrap{flex-wrap:wrap}.row input,.row select{flex:1;min-width:120px}.row.end{justify-content:flex-end}
+.space{justify-content:space-between}
+ul.keys{list-style:none;margin:0 0 10px;padding:0}ul.keys li{display:flex;gap:8px;align-items:center;padding:7px 0;border-bottom:1px dashed var(--line)}
+ul.keys li div{flex:1;min-width:0}ul.keys code{font-size:11px}
+section.danger h3{color:var(--bad)}section.danger .row{flex-wrap:wrap}
+#modal{position:fixed;inset:0;z-index:20;background:rgba(10,12,20,.35);display:grid;place-items:center;padding:20px;overflow:auto}
+#modal[hidden]{display:none}.modal{background:var(--card);border-radius:14px;padding:22px 24px;width:min(560px,100%);box-shadow:0 20px 60px rgba(0,0,0,.25);max-height:calc(100vh - 40px);overflow:auto}
+.modal.wide{width:min(820px,100%)}.modal h2{margin:0 0 6px;font-size:20px}.modal .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}@media(max-width:600px){.grid2{grid-template-columns:1fr}}
+.opts{display:flex;flex-direction:column;gap:6px;margin:4px 0 12px}.opts label{margin:0}
+.glist{display:flex;flex-wrap:wrap;gap:4px 14px;max-height:150px;overflow:auto;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin:4px 0 12px}
+.glist label{margin:0;font-weight:400;display:flex;gap:6px;align-items:center}.glist .warnmark{color:var(--warn);font-size:11px}
+.hint{font-size:12px;margin-top:4px;min-height:16px}.hint.bad{color:var(--bad)}.hint.ok{color:var(--ok)}
+.secret{display:flex;gap:8px;margin:14px 0}.secret input{font:18px ui-monospace,Menlo,Consolas,monospace;letter-spacing:.06em;text-align:center}
+#toasts{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:30;display:flex;flex-direction:column;gap:8px;align-items:center}
+.toast{background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.2);max-width:min(640px,90vw);animation:pop .2s}
+.toast.bad{background:var(--bad);color:#fff}@keyframes pop{from{transform:translateY(10px);opacity:0}}
+.finding{display:flex;gap:14px;padding:14px 16px;border-bottom:1px solid var(--line);align-items:flex-start}.finding:last-child{border-bottom:0}
+.finding .ic{flex:none;width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:13px}
+.finding.critical .ic{background:var(--badbg);color:var(--bad)}.finding.warning .ic{background:var(--warnbg);color:var(--warn)}
+.finding.info .ic{background:var(--infobg);color:var(--info)}.finding.ok .ic{background:var(--okbg);color:var(--ok)}
+.finding div{flex:1}.finding b{display:block}
+.login{max-width:440px;margin:12vh auto;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px}
+.login h1{margin:0 0 8px;font-size:22px}
+.gname{font-weight:600}.gname .pill{margin-left:6px}
+.hist td{font-size:13px}.hist .fail{color:var(--bad)}
+@media(max-width:760px){header.top,main{padding-left:12px;padding-right:12px}nav.tabs{padding:0 8px;overflow:auto}.hide-sm{display:none}td,th{padding:8px}}
+"""
+
+JS = r"""
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+const S = { data: null, tab: "users", filter: "people", q: "", sel: null, sysGroups: false, sizes: {}, checks: null, history: null };
+const POWERFUL = {
+  docker: "Members of docker can get full root access to this machine.",
+  lxd: "Members of lxd can get full root access to this machine.",
+  libvirt: "Members of libvirt control virtual machines with root-level access.",
+  disk: "Members of disk can read and write raw disks, which is the same as root.",
+  shadow: "Members of shadow can read everyone's password hashes.",
+  adm: "Members of adm can read all system logs.",
+  "systemd-journal": "Members of systemd-journal can read all system logs.",
+};
+const FILTERS = [["people", "People"], ["admins", "Admins"], ["online", "Online"], ["locked", "Locked"], ["system", "System"], ["all", "All"]];
+
+let TOKEN = "";
+(function () {
+  const m = location.hash.match(/[#&]t=([A-Za-z0-9_-]+)/);
+  if (m) {
+    TOKEN = m[1];
+    try { sessionStorage.setItem("usermgr-token", TOKEN); } catch (e) {}
+    history.replaceState(null, "", location.pathname);
+  } else {
+    try { TOKEN = sessionStorage.getItem("usermgr-token") || ""; } catch (e) {}
+  }
+})();
+
+async function api(path, body) {
+  const opt = { headers: { Authorization: "Bearer " + TOKEN } };
+  if (body !== undefined) { opt.method = "POST"; opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  let r;
+  try { r = await fetch(path, opt); } catch (e) { throw new Error("Can't reach usermgr. Is it still running in the terminal?"); }
+  if (r.status === 401) { loginView("The key in your link doesn't match. It changes every time usermgr starts: use the newest link from the terminal."); throw new Error("Not signed in"); }
+  const j = await r.json().catch(() => ({ error: "Unexpected answer from the server (" + r.status + ")" }));
+  if (!r.ok || j.error) throw new Error(j.error || "Error " + r.status);
+  return j;
+}
+
+function toast(msg, bad) {
+  const t = document.createElement("div");
+  t.className = "toast" + (bad ? " bad" : "");
+  t.textContent = msg;
+  $("#toasts").appendChild(t);
+  setTimeout(() => t.remove(), bad ? 9000 : 4500);
+}
+
+async function busy(el, fn) {
+  const label = el ? el.textContent : "";
+  if (el) { el.disabled = true; el.textContent = "Working…"; }
+  try { return await fn(); }
+  finally { if (el && el.isConnected) { el.disabled = false; el.textContent = label; } }
+}
+
+async function op(el, body) {
+  return busy(el, async () => {
+    try {
+      const r = await api("/api/op", body);
+      toast(r.message || "Done");
+      S.checks = null; S.history = null;
+      await load();
+      return r;
+    } catch (e) {
+      if (e.message !== "Not signed in") toast(e.message, true);
+      return null;
+    }
+  });
+}
+
+async function load() {
+  S.data = await api("/api/state");
+  render();
+}
+
+const user = (n) => S.data.users.find((u) => u.name === n);
+const groupInfo = (n) => S.data.groups.find((g) => g.name === n);
+const rw = () => !S.data.readonly;
+
+function hue(s) { let h = 0; for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) % 360; return h; }
+function avatar(u, big) {
+  const letter = (u.fullname || u.name).trim().charAt(0) || "?";
+  return `<span class="av${big ? " big" : ""}" style="background:hsl(${hue(u.name)} 52% ${u.person ? 48 : 62}%)">${esc(letter)}</span>`;
+}
+function ago(t) {
+  const s = Math.max(0, S.data.now - t);
+  for (const [u, n] of [["year", 31536000], ["month", 2592000], ["day", 86400], ["hour", 3600], ["minute", 60]])
+    if (s >= n) { const k = Math.floor(s / n); return `${k} ${u}${k > 1 ? "s" : ""} ago`; }
+  return "just now";
+}
+function bytes(n) {
+  if (n == null) return "–";
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i && n < 10 ? n.toFixed(1) : Math.round(n)) + " " + u[i];
+}
+function pills(u) {
+  const p = [];
+  if (u.online.length) p.push(["ok", "online"]);
+  if (u.admin) p.push(["admin", "admin"]);
+  if (u.locked) p.push(["bad", "locked"]);
+  else if (u.expired) p.push(["bad", "expired"]);
+  if (u.password === "empty" && u.can_login) p.push(["bad", "no password!"]);
+  else if (u.password === "none" && u.person) p.push(["muted", "key only"]);
+  if (u.must_change && !u.locked) p.push(["info", "new password due"]);
+  if (u.expires && !u.expired && !u.locked) p.push(["warn", "until " + u.expires]);
+  if (!u.person && !u.can_login && !p.length) p.push(["muted", "no login"]);
+  return p.map(([k, t]) => `<span class="pill ${k}">${esc(t)}</span>`).join("");
+}
+function lastLogin(u) {
+  if (u.online.length) return `<span class="pill ok" title="${esc(u.online.map((s) => s.tty + (s.from ? " from " + s.from : "")).join(", "))}">now</span>`;
+  if (u.last) return `<span title="${esc(new Date(u.last.time * 1000).toLocaleString() + (u.last.from ? " from " + u.last.from : ""))}">${ago(u.last.time)}</span>`;
+  return `<span class="muted">${S.data.lastlog_known ? "never" : "unknown"}</span>`;
+}
+
+// ---------------------------------------------------------------- layout
+function render() {
+  const d = S.data;
+  document.title = "Users · " + d.host;
+  const people = d.users.filter((u) => u.person);
+  const admins = d.users.filter((u) => u.admin && u.uid !== 0);
+  const online = d.users.filter((u) => u.online.length);
+  const problems = S.checks ? S.checks.filter((f) => f.level === "critical" || f.level === "warning").length : 0;
+  $("#app").innerHTML = `
+  <header class="top">
+    <div class="brand"><b>Users</b> on <span class="host">${esc(d.host)}</span></div>
+    <span class="badge ${d.readonly ? "ro" : "rw"}">${d.readonly ? "View only" : "Admin mode"}</span>
+    <div class="stats hide-sm">${people.length} people · ${admins.length} admin${admins.length === 1 ? "" : "s"} · ${online.length} online now</div>
+    <button class="ghost" data-act="reload" title="Reload">↻ Refresh</button>
+  </header>
+  <nav class="tabs">${[["users", "Users"], ["groups", "Groups"], ["health", "Health check"], ["history", "History"]]
+      .map(([k, l]) => `<button class="${S.tab === k ? "on" : ""}" data-act="tab" data-v="${k}">${l}${k === "health" && problems ? `<i>${problems}</i>` : ""}</button>`).join("")}</nav>
+  <main>${d.readonly ? `<div class="note">${esc(d.readonly_reason)}</div>` : ""}<div id="view"></div></main>`;
+  renderView();
+  if (S.sel) renderDrawer();
+}
+
+function renderView() {
+  const v = $("#view");
+  if (S.tab === "users") { v.innerHTML = usersView(); renderRows(); }
+  else if (S.tab === "groups") v.innerHTML = groupsView();
+  else if (S.tab === "health") { v.innerHTML = healthView(); if (!S.checks) loadChecks(); }
+  else if (S.tab === "history") { v.innerHTML = historyView(); if (!S.history) loadHistory(); }
+}
+
+// ---------------------------------------------------------------- users
+function matches(u) {
+  const f = S.filter;
+  if (f === "people" && !u.person) return false;
+  if (f === "system" && u.person) return false;
+  if (f === "admins" && !u.admin) return false;
+  if (f === "online" && !u.online.length) return false;
+  if (f === "locked" && !(u.locked || u.expired)) return false;
+  const q = S.q.trim().toLowerCase();
+  if (!q) return true;
+  return [u.name, u.fullname, u.home, u.shell, String(u.uid), ...u.groups].some((x) => String(x).toLowerCase().includes(q));
+}
+function usersView() {
+  const us = S.data.users;
+  const count = { people: us.filter((u) => u.person).length, system: us.filter((u) => !u.person).length, all: us.length,
+    admins: us.filter((u) => u.admin).length, locked: us.filter((u) => u.locked || u.expired).length, online: us.filter((u) => u.online.length).length };
+  return `<div class="bar">
+    <input id="q" type="search" placeholder="Search…  ( / )" value="${esc(S.q)}">
+    <div class="chips">${FILTERS.map(([k, l]) => `<button class="chip ${S.filter === k ? "on" : ""}" data-act="filter" data-v="${k}">${l}<i>${count[k]}</i></button>`).join("")}</div>
+    <span class="grow"></span>
+    <button class="ghost" data-act="measure-all" title="Work out how much disk space each person's home folder uses">Home sizes</button>
+    <button class="ghost" data-act="csv">Export</button>
+    ${rw() ? `<button data-act="bulk">Add many</button><button class="primary" data-act="new-user">+ New user</button>` : ""}
+  </div>
+  <div class="card scroll"><table><thead><tr><th>User</th><th>Status</th><th class="hide-sm">Groups</th><th>Last login</th><th class="num hide-sm">Home</th></tr></thead><tbody id="rows"></tbody></table></div>`;
+}
+function renderRows() {
+  const list = S.data.users.filter(matches);
+  $("#rows").innerHTML = list.map((u) => `<tr class="click ${S.sel === u.name ? "sel" : ""}" data-act="open" data-name="${esc(u.name)}">
+    <td><div class="who">${avatar(u)}<div><b>${esc(u.name)}</b><small>${esc(u.fullname || (u.person ? "" : "system account"))}</small></div></div></td>
+    <td>${pills(u)}</td>
+    <td class="hide-sm">${u.groups.map((g) => `<span class="g">${esc(g)}</span>`).join("")}</td>
+    <td>${lastLogin(u)}</td>
+    <td class="num hide-sm">${u.name in S.sizes ? bytes(S.sizes[u.name]) : u.home_exists && (u.person || u.uid === 0) ? `<button class="link" data-act="measure" data-name="${esc(u.name)}">measure</button>` : ""}</td>
+  </tr>`).join("") || `<tr><td colspan="5" class="empty">Nobody matches.</td></tr>`;
+}
+async function measure(name, el) {
+  if (el) el.textContent = "…";
+  try { S.sizes[name] = (await api("/api/size?name=" + encodeURIComponent(name))).bytes; }
+  catch (e) { toast(e.message, true); }
+  if (S.tab === "users") renderRows();
+}
+
+// ---------------------------------------------------------------- user panel
+function shellOptions(cur) {
+  const d = S.data, list = [...d.shells];
+  if (!list.includes(d.nologin)) list.push(d.nologin);
+  if (cur && !list.includes(cur)) list.push(cur);
+  return list.map((s) => `<option value="${esc(s)}" ${s === cur ? "selected" : ""}>${esc(s)}${s === d.nologin ? " (can't log in)" : ""}</option>`).join("");
+}
+function addableGroups(have) {
+  return S.data.groups.filter((g) => (!g.system || g.notable) && !g.admin && !(g.private && !g.notable) && !have.includes(g.name)).map((g) => g.name).sort();
+}
+function pwStatus(u) {
+  const t = { set: "Has a password", locked: "Password disabled (locked)", none: "No password: logs in with an SSH key only", empty: "⚠ Empty password: anyone can log in as this user!", unknown: "Unknown (needs root to see)" }[u.password] || u.password;
+  let s = esc(t);
+  if (u.pw_changed) s += ` · changed ${esc(u.pw_changed)}`;
+  if (u.must_change) s += ` · <b>must choose a new one at next login</b>`;
+  if (u.pw_expires) s += ` · expires ${esc(u.pw_expires)}`;
+  return s;
+}
+function renderDrawer() {
+  const u = user(S.sel);
+  if (!u) { closeDrawer(); return; }
+  const d = S.data, can = u.editable, dis = can ? "" : "disabled";
+  const others = u.groups.filter((g) => g !== d.admin_group);
+  const activity = [];
+  if (u.online.length) activity.push(`Logged in now: ${u.online.map((s) => esc(s.tty + (s.from ? " from " + s.from : ""))).join(", ")}`);
+  else if (u.last) activity.push(`Last login ${ago(u.last.time)} (${esc(new Date(u.last.time * 1000).toLocaleString())}${u.last.from ? " from " + esc(u.last.from) : ""})`);
+  else activity.push(d.lastlog_known ? "Has never logged in" : "Last login unknown");
+  activity.push(u.procs ? `${u.procs} program(s) running` : "No programs running");
+  $("#drawer").hidden = false;
+  $("#drawer").innerHTML = `<div class="scrim" data-act="close-drawer"></div><aside class="panel" role="dialog" aria-label="${esc(u.name)}">
+  <div class="phead">${avatar(u, true)}<div><h2>${esc(u.name)}</h2><div class="muted">${esc(u.fullname || "")}${u.fullname ? " · " : ""}UID ${u.uid} · group ${esc(u.group)}</div><div>${pills(u)}</div></div>
+    <button class="ghost x" data-act="close-drawer" title="Close (Esc)">✕</button></div>
+  ${can ? "" : `<section><div class="note" style="margin:0">${esc(u.why_readonly)}</div></section>`}
+  <section><h3>Details</h3>
+    <label>Full name<input id="f-full" value="${esc(u.fullname)}" ${dis} maxlength="100"></label>
+    <div class="grid2">
+      <label>Login shell<select id="f-shell" ${dis}>${shellOptions(u.shell)}</select></label>
+      <label>Account expires<input type="date" id="f-exp" value="${esc(u.expires_set || "")}" ${dis}></label>
+    </div>
+    <small style="margin:-6px 0 10px">Leave the date empty for "never". Handy for students, interns and visitors.</small>
+    <div class="row space"><span class="muted">Home <code>${esc(u.home)}</code>${u.home_exists ? "" : " <b>(missing)</b>"}</span>${can ? `<button data-act="save">Save</button>` : ""}</div>
+  </section>
+  <section><h3>Admin rights</h3>
+    <label class="check"><input type="checkbox" id="f-admin" data-act="admin" ${u.admin ? "checked" : ""} ${can && d.admin_group ? "" : "disabled"}>
+      <span>Can use <code>sudo</code>, which gives full control of this machine${d.admin_group ? ` (member of <code>${esc(d.admin_group)}</code>)` : ""}</span></label>
+    ${u.admin_via.length ? `<small>Admin through: ${esc(u.admin_via.join(", "))}</small>` : ""}
+  </section>
+  <section><h3>Groups</h3>
+    <div><span class="gchip plain" title="Main group">${esc(u.group)} <span class="muted">(main)</span></span>${others.map((g) => `<span class="gchip">${esc(g)}${can ? `<button data-act="rm-group" data-g="${esc(g)}" title="Remove from ${esc(g)}">×</button>` : ""}</span>`).join("")}</div>
+    ${can ? `<div class="row" style="margin-top:10px"><select id="f-addg"><option value="">Add to a group…</option>${addableGroups(u.groups).map((g) => `<option>${esc(g)}</option>`).join("")}</select><button data-act="add-group">Add</button></div>` : ""}
+  </section>
+  <section><h3>Password</h3>
+    <p class="muted" style="margin-top:0">${pwStatus(u)}</p>
+    ${can ? `<div class="row wrap"><button data-act="pw-gen">Generate a new password</button><input id="f-pw" type="password" placeholder="or type one (8+ characters)" autocomplete="new-password"><button data-act="pw-set">Set</button></div>
+    <label class="check" style="margin-top:8px"><input type="checkbox" id="f-must" checked> Make them choose their own password at next login</label>` : ""}
+  </section>
+  <section><h3>SSH keys <span class="count">${u.keys.length}</span></h3>
+    ${u.keys.length ? `<ul class="keys">${u.keys.map((k) => `<li><div><b>${esc(k.type.replace(/^ssh-|@openssh\.com$/g, ""))}</b> ${esc(k.comment || "(no comment)")}<br><code>${esc(k.fingerprint)}</code>${k.options ? `<small>options: ${esc(k.options)}</small>` : ""}</div>${can && k.fingerprint ? `<button class="ghost" data-act="rm-key" data-fp="${esc(k.fingerprint)}">Remove</button>` : ""}</li>`).join("")}</ul>` : `<p class="muted" style="margin-top:0">No keys.</p>`}
+    ${can ? `<textarea id="f-key" rows="3" placeholder="Paste a public key: ssh-ed25519 AAAA… name@laptop  (several lines are fine)"></textarea><div class="row end" style="margin-top:8px"><button data-act="add-key">Add key</button></div>` : ""}
+  </section>
+  <section><h3>Activity</h3><p style="margin-top:0">${activity.join("<br>")}</p>
+    ${can && u.procs ? `<button data-act="kill">Stop all their programs</button>` : ""}
+  </section>
+  ${can ? `<section class="danger"><h3>Account</h3>
+    ${u.locked
+      ? `<p style="margin-top:0">This account is locked: nobody can log in as ${esc(u.name)}. Their files are untouched.</p><div class="row"><button class="primary" data-act="unlock">Unlock</button><button class="danger" data-act="delete">Delete account…</button></div>`
+      : `<p style="margin-top:0">Locking stops every way of logging in (password and SSH keys) but keeps their files. You can unlock at any time.</p><div class="row"><button data-act="lock">Lock account</button><button class="danger" data-act="delete">Delete account…</button></div>`}
+  </section>` : ""}
+  </aside>`;
+  document.querySelectorAll("#rows tr").forEach((tr) => tr.classList.toggle("sel", tr.dataset.name === S.sel));
+}
+function closeDrawer() {
+  S.sel = null;
+  $("#drawer").hidden = true;
+  $("#drawer").innerHTML = "";
+  document.querySelectorAll("#rows tr.sel").forEach((tr) => tr.classList.remove("sel"));
+}
+
+// ---------------------------------------------------------------- dialogs
+function showModal(html, wide) {
+  const m = $("#modal");
+  m.innerHTML = `<div class="modal${wide ? " wide" : ""}" role="dialog">${html}</div>`;
+  m.hidden = false;
+  const f = m.querySelector("input:not([type=checkbox]):not([type=radio]):not([readonly]),textarea");
+  if (f) f.focus();
+}
+function closeModal() { $("#modal").hidden = true; $("#modal").innerHTML = ""; }
+
+function showSecret(title, text, sub) {
+  showModal(`<h2>${esc(title)}</h2><p>Give this to them privately (in person or a direct message). It's shown only once.</p>
+  <div class="secret"><input id="secret" readonly value="${esc(text)}"><button data-act="copy" data-src="#secret">Copy</button></div>
+  ${sub ? `<p class="muted">${esc(sub)}</p>` : ""}<div class="actions"><button class="primary" data-act="close-modal">Done</button></div>`);
+}
+
+function suggestName(full) {
+  const base = full.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).join("").replace(/^[0-9]+/, "").slice(0, 28);
+  if (!base) return "";
+  let n = base, i = 2;
+  while (taken(n)) n = base + i++;
+  return n;
+}
+const taken = (n) => S.data.users.some((u) => u.name === n) || S.data.groups.some((g) => g.name === n);
+function nameHint(n) {
+  if (!n) return ["", ""];
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(n)) return ["bad", "Lowercase letters, digits, - and _, starting with a letter (max 32)."];
+  if (taken(n)) return ["bad", "That name is taken."];
+  return ["ok", "✓ Available"];
+}
+function groupPicker(id, preselect) {
+  const gs = S.data.groups.filter((g) => (!g.system || g.notable) && !g.admin && !(g.private && !g.notable));
+  if (!gs.length) return `<p class="muted">No extra groups on this machine yet.</p>`;
+  return `<div class="glist" id="${id}">${gs.map((g) => `<label title="${esc(POWERFUL[g.name] || "")}"><input type="checkbox" value="${esc(g.name)}" ${preselect.includes(g.name) ? "checked" : ""}> ${esc(g.name)}${POWERFUL[g.name] ? ' <span class="warnmark">⚠</span>' : ""}</label>`).join("")}</div>`;
+}
+const picked = (id) => [...document.querySelectorAll(`#${id} input:checked`)].map((x) => x.value);
+function powerfulWarning(groups) {
+  const w = groups.filter((g) => POWERFUL[g]).map((g) => POWERFUL[g]);
+  return !w.length || confirm(w.join("\n") + "\n\nContinue?");
+}
+
+function newUserDialog() {
+  const d = S.data;
+  showModal(`<h2>New user</h2>
+  <div class="grid2">
+    <label>Full name<input id="n-full" placeholder="Ada Lovelace" maxlength="100"></label>
+    <label>Username<input id="n-name" placeholder="ada" autocomplete="off" spellcheck="false"><div class="hint" id="n-hint"></div></label>
+  </div>
+  <h3>Password</h3>
+  <div class="opts">
+    <label class="check"><input type="radio" name="pwm" value="generate" checked> Generate one for me (shown once, to pass on)</label>
+    <label class="check"><input type="radio" name="pwm" value="set"> Let me type one</label>
+    <label class="check"><input type="radio" name="pwm" value="none"> No password, SSH key only</label>
+  </div>
+  <input id="n-pw" type="password" placeholder="Password (8+ characters)" autocomplete="new-password" hidden style="margin-bottom:10px">
+  <label class="check"><input type="checkbox" id="n-must" checked> Make them choose their own password at first login</label>
+  <label class="check"><input type="checkbox" id="n-admin"> <span>Admin: can use <code>sudo</code> (full control of this machine)</span></label>
+  <h3 style="margin-top:14px">Groups</h3>${groupPicker("n-groups", [])}
+  <div class="grid2">
+    <label>Login shell<select id="n-shell">${shellOptions(d.default_shell)}</select></label>
+    <label>Account expires (optional)<input type="date" id="n-exp"></label>
+  </div>
+  <label>SSH public key (optional)<textarea id="n-key" rows="2" placeholder="ssh-ed25519 AAAA… name@laptop"></textarea></label>
+  <div class="actions"><button data-act="close-modal">Cancel</button><button class="primary" data-act="create">Create user</button></div>`);
+  let edited = false;
+  $("#n-full").addEventListener("input", (e) => { if (!edited) { $("#n-name").value = suggestName(e.target.value); hint(); } });
+  $("#n-name").addEventListener("input", () => { edited = !!$("#n-name").value; hint(); });
+  document.querySelectorAll("input[name=pwm]").forEach((r) => r.addEventListener("change", () => {
+    const m = document.querySelector("input[name=pwm]:checked").value;
+    $("#n-pw").hidden = m !== "set";
+    $("#n-must").disabled = m === "none";
+  }));
+  function hint() { const [k, t] = nameHint($("#n-name").value); $("#n-hint").className = "hint " + k; $("#n-hint").textContent = t; }
+}
+
+async function createUser(el) {
+  const mode = document.querySelector("input[name=pwm]:checked").value;
+  const groups = picked("n-groups");
+  if (!powerfulWarning(groups)) return;
+  const body = { op: "create", name: $("#n-name").value.trim(), fullname: $("#n-full").value.trim(), password_mode: mode,
+    password: $("#n-pw").value, must_change: $("#n-must").checked, admin: $("#n-admin").checked, groups,
+    shell: $("#n-shell").value, expires: $("#n-exp").value, ssh_keys: $("#n-key").value };
+  const [k, t] = nameHint(body.name);
+  if (k === "bad" || !body.name) { toast(t || "Choose a username", true); $("#n-name").focus(); return; }
+  if (body.admin && !confirm(`${body.name} will have full control of this machine. Continue?`)) return;
+  const r = await op(el, body);
+  if (!r) return;
+  closeModal();
+  S.sel = body.name; renderDrawer();
+  if (r.password) showSecret(`Password for ${body.name}`, r.password, body.must_change ? "They'll be asked to choose their own password the first time they log in." : "");
+}
+
+function bulkDialog() {
+  showModal(`<h2>Add many users</h2>
+  <p class="muted" style="margin-top:0">One person per line: <code>username</code>, optionally followed by <code>, Full Name</code> and <code>, extra groups</code>. Each gets a generated password, shown at the end.</p>
+  <textarea id="b-lines" rows="8" spellcheck="false" placeholder="alice&#10;bob, Bob Chen&#10;carol, Carol Wu, docker video"></textarea>
+  <h3 style="margin-top:14px">For everyone</h3>${groupPicker("b-groups", [])}
+  <div class="grid2"><label>Login shell<select id="b-shell">${shellOptions(S.data.default_shell)}</select></label>
+    <label>Accounts expire (optional)<input type="date" id="b-exp"></label></div>
+  <label class="check"><input type="checkbox" id="b-must" checked> Make them choose their own password at first login</label>
+  <div class="actions"><button data-act="close-modal">Cancel</button><button class="primary" data-act="bulk-run">Create users</button></div>`, true);
+}
+async function bulkRun(el) {
+  const groups = picked("b-groups");
+  if (!$("#b-lines").value.trim()) { toast("Add at least one line", true); return; }
+  if (!powerfulWarning(groups)) return;
+  const r = await op(el, { op: "bulk", lines: $("#b-lines").value, groups, shell: $("#b-shell").value, expires: $("#b-exp").value, must_change: $("#b-must").checked });
+  if (!r) return;
+  S.bulk = r.rows;
+  showModal(`<h2>${esc(r.message)}</h2><p>Hand out the passwords privately. They're shown only now: copy or download them before closing.</p>
+  <div class="card" style="max-height:50vh;overflow:auto"><table><thead><tr><th>User</th><th>Password</th><th>Result</th></tr></thead><tbody>
+  ${r.rows.map((x) => `<tr><td><b>${esc(x.name)}</b><small>${esc(x.fullname)}</small></td><td><code>${esc(x.password || "")}</code></td><td class="${x.ok ? "" : "muted"}">${x.ok ? '<span class="pill ok">created</span>' : esc(x.message)}</td></tr>`).join("")}
+  </tbody></table></div>
+  <div class="actions"><button data-act="bulk-copy">Copy all</button><button data-act="bulk-csv">Download CSV</button><button class="primary" data-act="close-modal">Done</button></div>`, true);
+}
+
+async function deleteDialog(u) {
+  showModal(`<h2>Delete ${esc(u.name)}?</h2>
+  <p class="muted" style="margin-top:0">Not sure? <button class="link" data-act="lock-instead">Lock the account instead</button>: nobody can log in, and nothing is lost.</p>
+  <p id="d-size">Home folder <code>${esc(u.home)}</code>: ${u.home_exists ? "measuring…" : "doesn't exist"}</p>
+  <div class="opts">
+    <label class="check"><input type="checkbox" id="d-arch" ${u.home_exists ? "" : "disabled"}> <span>Save a copy of the home folder first (to <code>${esc(S.data.backup_dir)}</code>)</span></label>
+    <label class="check"><input type="checkbox" id="d-home" ${u.home_safe ? "checked" : "disabled"}> Delete the home folder and everything in it</label>
+    ${u.home_exists && !u.home_safe ? `<small>This home folder is shared, or not owned by ${esc(u.name)}, so it will be kept.</small>` : ""}
+    ${u.procs ? `<label class="check"><input type="checkbox" id="d-kill" checked> Stop their ${u.procs} running program(s)</label>` : ""}
+  </div>
+  <label>Type <b>${esc(u.name)}</b> to confirm<input id="d-confirm" autocomplete="off" spellcheck="false"></label>
+  <div class="actions"><button data-act="close-modal">Cancel</button><button class="danger solid" data-act="do-delete">Delete ${esc(u.name)}</button></div>`);
+  if (!u.home_exists) return;
+  try {
+    const b = (await api("/api/size?name=" + encodeURIComponent(u.name))).bytes;
+    S.sizes[u.name] = b;
+    if (!$("#d-size")) return;
+    $("#d-size").innerHTML = `Home folder <code>${esc(u.home)}</code>: <b>${bytes(b)}</b>`;
+    if (b != null && b < 5 * 1024 ** 3) $("#d-arch").checked = true;
+    else if (b != null) $("#d-size").innerHTML += ` <span class="muted">(large: saving a copy may take a while and needs as much free space)</span>`;
+  } catch (e) { if ($("#d-size")) $("#d-size").textContent = "Couldn't measure the home folder."; }
+}
+
+// ---------------------------------------------------------------- groups
+function groupsView() {
+  const d = S.data, can = rw();
+  const gs = d.groups.filter((g) => S.sysGroups || (!g.system || g.notable || g.admin) && !(g.private && !g.notable && !g.members.filter((m) => m !== g.name).length));
+  const people = d.users.filter((u) => u.person).map((u) => u.name);
+  return `<div class="bar">
+    ${can ? `<input id="g-new" placeholder="new group name" style="max-width:220px"><button class="primary" data-act="group-create">Create group</button>` : ""}
+    <span class="grow"></span>
+    <label class="check" style="margin:0"><input type="checkbox" data-act="sysgroups" ${S.sysGroups ? "checked" : ""}> Show all groups (incl. system and personal ones)</label>
+  </div>
+  <div class="card"><table><thead><tr><th>Group</th><th>Members</th>${can ? "<th>Add someone</th><th></th>" : ""}</tr></thead><tbody>
+  ${gs.map((g) => `<tr>
+    <td class="gname">${esc(g.name)}${g.admin ? '<span class="pill admin">admin</span>' : ""}${POWERFUL[g.name] ? `<span class="pill warn" title="${esc(POWERFUL[g.name])}">powerful</span>` : ""}<small>GID ${g.gid}${g.primary_of.length ? " · main group of " + esc(g.primary_of.slice(0, 4).join(", ")) + (g.primary_of.length > 4 ? "…" : "") : ""}</small></td>
+    <td>${g.members.map((m) => `<span class="gchip${can ? "" : " plain"}">${esc(m)}${can ? `<button data-act="g-rm" data-g="${esc(g.name)}" data-u="${esc(m)}" title="Remove ${esc(m)} from ${esc(g.name)}">×</button>` : ""}</span>`).join("") || '<span class="muted">nobody</span>'}</td>
+    ${can ? `<td><select data-act="g-add" data-g="${esc(g.name)}"><option value="">+ add…</option>${people.filter((p) => !g.members.includes(p)).map((p) => `<option>${esc(p)}</option>`).join("")}</select></td>
+    <td class="num">${!g.system && !g.admin && !g.primary_of.length ? `<button class="ghost" data-act="group-delete" data-g="${esc(g.name)}">Delete</button>` : ""}</td>` : ""}
+  </tr>`).join("") || `<tr><td colspan="4" class="empty">No groups yet. Groups let several people share folders: create one, add people, then give the folder to the group.</td></tr>`}
+  </tbody></table></div>`;
+}
+
+// ---------------------------------------------------------------- health & history
+async function loadChecks() {
+  try { S.checks = (await api("/api/checks")).findings; } catch (e) { S.checks = []; toast(e.message, true); }
+  if (S.tab === "health") render();
+}
+function healthView() {
+  if (!S.checks) return `<div class="center muted">Checking…</div>`;
+  const icon = { critical: "!", warning: "!", info: "i", ok: "✓" };
+  return `<div class="bar"><span class="muted">Looks for risky, forgotten or broken accounts.</span><span class="grow"></span><button data-act="recheck">Check again</button></div>
+  <div class="card">${S.checks.map((f) => `<div class="finding ${f.level}"><span class="ic">${icon[f.level]}</span><div><b>${esc(f.title)}</b>${f.detail ? `<span class="muted">${esc(f.detail)}</span>` : ""}</div>
+    ${f.user && user(f.user) ? `<button data-act="open" data-name="${esc(f.user)}">Open</button>` : ""}</div>`).join("")}</div>`;
+}
+async function loadHistory() {
+  try { S.history = await api("/api/history"); } catch (e) { S.history = { entries: [] }; toast(e.message, true); }
+  if (S.tab === "history") renderView();
+}
+const OPN = { create: "created", bulk: "added many", update: "edited", admin: "admin rights", password: "password", lock: "locked", unlock: "unlocked",
+  keys: "SSH keys", kill: "stopped programs", delete: "deleted", group_create: "created group", group_delete: "deleted group", group_member: "group membership" };
+function historyView() {
+  if (!S.history) return `<div class="center muted">Loading…</div>`;
+  const e = S.history.entries;
+  return `<p class="muted">Every change made with usermgr, newest first. Stored in <code>${esc(S.history.file)}</code>.</p>
+  <div class="card"><table class="hist"><thead><tr><th>When</th><th>By</th><th>Action</th><th>Who</th><th>Result</th></tr></thead><tbody>
+  ${e.map((x) => `<tr><td style="white-space:nowrap">${esc(x.time)}</td><td>${esc(x.by)}</td><td>${esc(OPN[x.op] || x.op)}</td><td>${esc(x.target)}</td><td class="${x.ok ? "" : "fail"}">${x.ok ? "" : "✗ "}${esc(x.message)}</td></tr>`).join("") || `<tr><td colspan="5" class="empty">No changes yet.</td></tr>`}
+  </tbody></table></div>`;
+}
+
+// ---------------------------------------------------------------- files
+function download(name, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + text], { type: "text/csv;charset=utf-8" }));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const csvCell = (v) => { const s = String(v == null ? "" : v); return /[",\n]/.test(s) || /^[=+\-@]/.test(s) ? '"' + s.replace(/"/g, '""').replace(/^([=+\-@])/, "'$1") + '"' : s; };
+const csv = (rows) => rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
+async function copyText(text, el) {
+  try { await navigator.clipboard.writeText(text); if (el) { el.textContent = "Copied ✓"; setTimeout(() => { if (el.isConnected) el.textContent = "Copy"; }, 1500); } }
+  catch (e) { toast("Couldn't copy: select the text and press Ctrl+C", true); }
+}
+
+// ---------------------------------------------------------------- actions
+const A = {
+  reload: (el) => busy(el, () => { S.checks = null; S.history = null; return load().catch((e) => toast(e.message, true)); }),
+  tab: (el) => { S.tab = el.dataset.v; render(); },
+  filter: (el) => { S.filter = el.dataset.v; renderView(); },
+  open: (el) => { S.sel = el.dataset.name; renderDrawer(); },
+  "close-drawer": closeDrawer,
+  "close-modal": closeModal,
+  measure: (el) => measure(el.dataset.name, el),
+  "measure-all": (el) => busy(el, async () => { for (const u of S.data.users.filter((x) => x.person && x.home_exists && !(x.name in S.sizes))) await measure(u.name); }),
+  csv: () => {
+    const rows = [["username", "full name", "uid", "admin", "status", "last login", "groups", "home", "shell"]];
+    for (const u of S.data.users.filter(matches))
+      rows.push([u.name, u.fullname, u.uid, u.admin ? "yes" : "", [u.online.length ? "online" : "", u.locked ? "locked" : "", u.expired ? "expired" : ""].filter(Boolean).join(" "),
+        u.last ? new Date(u.last.time * 1000).toISOString().slice(0, 16).replace("T", " ") : "", u.groups.join(" "), u.home, u.shell]);
+    download(`users-${S.data.host}.csv`, csv(rows));
+  },
+  "new-user": newUserDialog,
+  create: createUser,
+  bulk: bulkDialog,
+  "bulk-run": bulkRun,
+  "bulk-copy": (el) => copyText(S.bulk.filter((x) => x.ok).map((x) => `${x.name}  ${x.password}`).join("\n"), el),
+  "bulk-csv": () => download(`new-users-${S.data.host}.csv`, csv([["username", "full name", "password", "result"], ...S.bulk.map((x) => [x.name, x.fullname, x.password || "", x.message])])),
+  copy: (el) => copyText($(el.dataset.src).value, el),
+  save: (el) => op(el, { op: "update", name: S.sel, fullname: $("#f-full").value, shell: $("#f-shell").value, expires: $("#f-exp").value }),
+  admin: async (el) => {
+    const on = el.checked;
+    el.checked = !on;
+    if (!confirm(on ? `Give ${S.sel} full control of this machine (sudo)?` : `Remove ${S.sel}'s admin rights?`)) return;
+    await op(null, { op: "admin", name: S.sel, on });
+  },
+  "add-group": (el) => {
+    const g = $("#f-addg").value;
+    if (!g) { toast("Pick a group first", true); return; }
+    if (!powerfulWarning([g])) return;
+    op(el, { op: "group_member", group: g, name: S.sel, add: true });
+  },
+  "rm-group": (el) => op(el, { op: "group_member", group: el.dataset.g, name: S.sel, add: false }),
+  "pw-gen": async (el) => {
+    if (!confirm(`Replace ${S.sel}'s password with a new generated one?`)) return;
+    const must = $("#f-must").checked, name = S.sel;
+    const r = await op(el, { op: "password", name, must_change: must });
+    if (r && r.password) showSecret(`New password for ${name}`, r.password, must ? "They'll be asked to choose their own password at next login." : "");
+  },
+  "pw-set": async (el) => {
+    const p = $("#f-pw").value;
+    if (p.length < 8) { toast("Passwords need at least 8 characters", true); return; }
+    await op(el, { op: "password", name: S.sel, password: p, must_change: $("#f-must").checked });
+  },
+  "add-key": (el) => {
+    const k = $("#f-key").value.trim();
+    if (!k) { toast("Paste a public key first", true); return; }
+    op(el, { op: "keys", name: S.sel, add: k });
+  },
+  "rm-key": (el) => { if (confirm("Remove this key? Whoever holds it can no longer log in with it.")) op(el, { op: "keys", name: S.sel, remove: el.dataset.fp }); },
+  kill: (el) => { if (confirm(`Stop all programs run by ${S.sel}? Unsaved work in them is lost.`)) op(el, { op: "kill", name: S.sel }); },
+  lock: (el) => {
+    const u = user(S.sel);
+    if (!confirm(`Lock ${u.name}? They won't be able to log in (password or SSH key) until you unlock.` + (u.procs ? `\n\nTheir ${u.procs} running program(s) keep running; stop them separately if needed.` : ""))) return;
+    op(el, { op: "lock", name: S.sel });
+  },
+  "lock-instead": async () => { closeModal(); await op(null, { op: "lock", name: S.sel }); },
+  unlock: (el) => op(el, { op: "unlock", name: S.sel }),
+  delete: () => deleteDialog(user(S.sel)),
+  "do-delete": async (el) => {
+    const name = S.sel;
+    if ($("#d-confirm").value.trim() !== name) { toast(`Type ${name} to confirm`, true); $("#d-confirm").focus(); return; }
+    const r = await op(el, { op: "delete", name, confirm: name, archive: $("#d-arch").checked, remove_home: $("#d-home").checked, kill: !!($("#d-kill") && $("#d-kill").checked) });
+    if (r) { closeModal(); closeDrawer(); }
+  },
+  sysgroups: (el) => { S.sysGroups = el.checked; renderView(); },
+  "group-create": (el) => {
+    const n = $("#g-new").value.trim();
+    if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(n)) { toast("Group names: lowercase letters, digits, - and _, starting with a letter", true); return; }
+    op(el, { op: "group_create", group: n });
+  },
+  "group-delete": (el) => { if (confirm(`Delete group ${el.dataset.g}? Files owned by it are kept but show a number instead of a name.`)) op(el, { op: "group_delete", group: el.dataset.g }); },
+  "g-rm": (el) => op(el, { op: "group_member", group: el.dataset.g, name: el.dataset.u, add: false }),
+  recheck: (el) => busy(el, async () => { S.checks = null; renderView(); await loadChecks(); }),
+  "use-token": () => {
+    const v = $("#tok").value.trim(), m = v.match(/[#&]t=([A-Za-z0-9_-]+)/);
+    TOKEN = m ? m[1] : v;
+    try { sessionStorage.setItem("usermgr-token", TOKEN); } catch (e) {}
+    start();
+  },
+};
+
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act]");
+  if (!el || el.disabled || el.tagName === "SELECT") return;
+  const fn = A[el.dataset.act];
+  if (!fn) return;
+  if (el.tagName !== "INPUT") e.preventDefault();
+  fn(el, e);
+});
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  if (el.tagName === "SELECT" && el.dataset.act === "g-add" && el.value) {
+    const name = el.value; el.value = "";
+    if (powerfulWarning([el.dataset.g])) op(el, { op: "group_member", group: el.dataset.g, name, add: true });
+  }
+});
+document.addEventListener("input", (e) => { if (e.target.id === "q") { S.q = e.target.value; renderRows(); } });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { if (!$("#modal").hidden) closeModal(); else if (S.sel) closeDrawer(); }
+  if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && $("#q")) { e.preventDefault(); $("#q").focus(); }
+  if (e.key === "Enter" && e.target.id === "tok") A["use-token"]();
+});
+$("#modal").addEventListener("mousedown", (e) => { if (e.target.id === "modal") closeModal(); });
+
+function loginView(msg) {
+  $("#app").innerHTML = `<div class="login"><h1>usermgr</h1>
+  <p>${esc(msg || "Open the link printed in the terminal where you started usermgr. It contains a secret key.")}</p>
+  <label>…or paste that link here<input id="tok" placeholder="http://127.0.0.1:8787/#t=…" autocomplete="off"></label>
+  <div class="row end"><button class="primary" data-act="use-token">Open</button></div></div>`;
+}
+function start() {
+  if (!TOKEN) { loginView(); return; }
+  load().catch((e) => { if (e.message !== "Not signed in") $("#app").innerHTML = `<div class="center"><b>${esc(e.message)}</b></div>`; });
+}
+start();
+"""
+
+if __name__ == "__main__":
+    sys.exit(main())

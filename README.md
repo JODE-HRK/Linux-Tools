@@ -41,6 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/JODE-HRK/Linux-Tools/main/install.s
 | [`snapback`](#snapback) | **Time-Machine-style backups** with rsync: full snapshots that share unchanged files |
 | [`extract`](#extract) | Unpack **any archive** safely into its own folder; also create archives |
 | [`onchange`](#onchange) | **Re-run a command when files change**: tests, builds, LaTeX, dev servers |
+| [`usermgr`](#usermgr) | **Web page to manage Linux users**: add people (one or many), passwords, sudo, SSH keys, groups, lock/delete, health check |
 
 They work well together:
 
@@ -210,11 +211,40 @@ onchange -r -e py -- python app.py    # restart a server on change
 onchange -e py -- ruff check {}       # {} = the changed file
 ```
 
+### usermgr
+
+A web page for managing the people on a shared server (lab, GPU box, class machine).
+
+```bash
+sudo usermgr                 # start it, then open the link it prints
+usermgr list                 # people, admins, who's online, last login
+sudo usermgr check           # health check from the terminal (exit code 1 if something needs attention)
+```
+
+On the page:
+- **Users:** search and filter (people, admins, online, locked), last login, home folder sizes, export to CSV.
+- **New user:** suggests a username from the full name, generates a password that is shown once, makes them pick their own at first login, and can set groups, an expiry date for students and visitors, and an SSH key.
+- **Add many:** paste `alice`, `bob, Bob Chen`, `carol, Carol Wu, docker` one per line. Everyone gets a password, and you can download the list as a CSV.
+- **Per person:** edit name, shell and expiry date; turn sudo on or off; add or remove groups; reset the password; add or remove SSH keys (shows fingerprints, refuses private keys); stop their programs; **lock** (blocks password *and* SSH-key logins, keeps files, can be undone) or **delete** (can save a copy of the home folder first, and won't delete a home that is shared or not theirs).
+- **Groups:** create groups, add and remove members, with warnings for groups that are equivalent to root (`docker`, `lxd`, `disk`, …).
+- **Health check:** UID-0 accounts other than root, empty passwords, accounts nobody has used in 90+ days, homes that anyone can write to, broken `.ssh` permissions, sudo rules for people who no longer exist, leftover home folders, and more.
+- **History:** every change, by whom and when (`/var/log/usermgr.log`; passwords are never logged).
+
+Safe by default:
+- It listens on `127.0.0.1` only. The link contains a random key, and every request must carry it.
+- From your laptop, tunnel in with `ssh -L 8787:127.0.0.1:8787 you@server`, then open the link.
+- It won't touch root or system accounts (`--allow-system` to allow that), or lock or delete the account you started it from.
+- Without root, or with `--read-only`, the page is view-only.
+- All changes go through `useradd`, `usermod`, `chpasswd` and `gpasswd`, as a sysadmin would do them by hand.
+
+Options: `--port 9000`, `--open`, `--token-file FILE` (keeps the same link across restarts), and `--host 0.0.0.0 --cert c.pem --key k.pem` to serve HTTPS on the network.
+
 ---
 
 ## Requirements
 
 - Linux with Python 3.8 or newer.
+- `usermgr` uses the standard `useradd`/`usermod`/`chpasswd`/`gpasswd` (installed on Debian, Ubuntu, RHEL, Fedora, Arch, …).
 - Optional, used when present: `systemd` (autorun), `rsync` (snapback), `nvidia-smi` (gpu), `7z`/`unrar`/`zstd` (extract), `ss` (portwho, falls back to `/proc`).
 
 ## Tests
@@ -223,7 +253,7 @@ onchange -e py -- ruff check {}       # {} = the changed file
 tests/run.sh
 ```
 
-Runs every tool in a temporary folder with a temporary `$HOME`, so it never changes your system. GitHub Actions runs it on every push (Python 3.8 and 3.12).
+Runs every tool in a temporary folder with a temporary `$HOME`, so it never changes your system. `LT_TEST_ROOT=1 tests/run.sh` also tests `usermgr` for real: it creates, changes and deletes a throwaway user. That needs root or passwordless sudo; CI does it. GitHub Actions runs it on every push (Python 3.8 and 3.12).
 
 ## License
 

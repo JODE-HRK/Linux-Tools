@@ -46,7 +46,7 @@ if [ ${#tools[@]} -eq 0 ]; then
   if [ -n "$src" ]; then
     for f in "$src"/*; do tools+=("$(basename "$f")"); done
   else
-    tools=(autorun bgrun cleanup diskuse dupes extract gpu mirror netcheck notify onchange portwho snapback sysinfo)
+    tools=(autorun bgrun cleanup diskuse dupes extract gpu mirror netcheck notify onchange portwho snapback sysinfo usermgr)
   fi
 fi
 

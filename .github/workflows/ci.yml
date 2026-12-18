@@ -24,6 +24,8 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq rsync zstd cron >/dev/null
       - name: Run tests
         run: tests/run.sh
+        env:
+          LT_TEST_ROOT: "1"
 
   shellcheck:
     runs-on: ubuntu-latest
